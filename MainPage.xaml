@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="AkiCastWin.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:local="using:AkiCastWin"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+
+    <Grid>
+        <ScrollViewer BorderThickness="0">
+        <StackPanel x:Name="RootPanel" Padding="20" Spacing="14">
+
+            <Grid>
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Image Width="20" Height="20" Source="Assets/AppIcon.ico" />
+                    <TextBlock Text="AkiCast" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+                <Border x:Name="StatusPill" HorizontalAlignment="Right" VerticalAlignment="Center"
+                        CornerRadius="9" Padding="8,3" Background="Gray">
+                    <TextBlock x:Name="StatusPillText" Text="Idle" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                </Border>
+            </Grid>
+
+            <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="False" />
+
+            <Grid>
+                <TextBlock Text="Receiver" FontSize="12" FontWeight="SemiBold"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                    <ProgressRing x:Name="DiscoverProgress" Width="16" Height="16" IsActive="False" VerticalAlignment="Center" />
+                    <Button x:Name="DiscoverButton" Content="Discover" Click="DiscoverButton_Click" />
+                </StackPanel>
+            </Grid>
+
+            <ListView x:Name="DeviceList" SelectionMode="Single" MaxHeight="260"
+                      SelectionChanged="DeviceList_SelectionChanged">
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="local:DeviceInfo">
+                        <StackPanel Margin="0,4" Spacing="2">
+                            <TextBlock Text="{x:Bind DisplayName}" />
+                            <TextBlock Text="{x:Bind Detail}" FontSize="12"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <StackPanel x:Name="EmptyPanel" Spacing="4">
+                <TextBlock x:Name="EmptyTitle" Text="No AirPlay receivers found" />
+                <TextBlock Text="Run Discover, or type an address below."
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Address" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                <TextBox x:Name="HostBox" Grid.Column="1" PlaceholderText="IP address" TextChanged="HostBox_TextChanged" />
+                <TextBox x:Name="PortBox" Grid.Column="2" Width="72" PlaceholderText="7000" TextChanged="PortBox_TextChanged" />
+                <Button x:Name="ConnectButton" Grid.Column="3" Content="Connect" Click="ConnectButton_Click" />
+            </Grid>
+
+            <StackPanel x:Name="StreamingPanel" Spacing="14" Visibility="Collapsed">
+                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                <Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock x:Name="HeroLatencyText" Text="0" FontSize="34" FontWeight="SemiBold" />
+                        <TextBlock Text="ms effective latency" FontSize="12" VerticalAlignment="Bottom" Margin="0,0,0,6"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <StackPanel x:Name="ReceiverVolumePanel" HorizontalAlignment="Right" Spacing="2">
+                        <TextBlock x:Name="ReceiverVolumeText" Text="0" FontSize="20" FontWeight="SemiBold"
+                                   HorizontalAlignment="Right" TextAlignment="Right" />
+                        <TextBlock Text="Receiver volume" FontSize="12" HorizontalAlignment="Right"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Grid>
+
+                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                <TextBlock Text="Output" FontSize="12" FontWeight="SemiBold"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                <Grid>
+                    <TextBlock Text="Volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="VolumeValueText" HorizontalAlignment="Right" Text="34" />
+                </Grid>
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <SymbolIcon Symbol="Mute" VerticalAlignment="Center" />
+                    <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1" TickFrequency="10"
+                            ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted" />
+                    <SymbolIcon Symbol="Volume" Grid.Column="2" VerticalAlignment="Center" />
+                </Grid>
+
+                <RadioButtons x:Name="LatencyModes" Header="Latency" MaxColumns="2" SelectedIndex="0"
+                              SelectionChanged="LatencyModes_SelectionChanged">
+                    <RadioButton Content="Auto" />
+                    <RadioButton Content="Fixed" />
+                </RadioButtons>
+
+                <StackPanel x:Name="FixedPanel" Spacing="4" Visibility="Collapsed">
+                    <Grid>
+                        <TextBlock Text="Fixed latency" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="FixedValueText" HorizontalAlignment="Right" Text="100 ms" />
+                    </Grid>
+                    <Slider x:Name="FixedSlider" Minimum="32" Maximum="1000" StepFrequency="1" TickFrequency="100"
+                            ValueChanged="FixedSlider_ValueChanged" ManipulationCompleted="FixedSlider_ManipulationCompleted" />
+                </StackPanel>
+
+                <ToggleSwitch x:Name="SystemAudioSwitch" Header="System audio" Toggled="SystemAudioSwitch_Toggled" />
+                <ToggleSwitch x:Name="ToneSwitch" Header="Test tone" Toggled="ToneSwitch_Toggled" />
+
+                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                <TextBlock Text="Stream" FontSize="12" FontWeight="SemiBold"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Grid>
+                    <TextBlock Text="Silence insertions" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="StatUnderrunsText" HorizontalAlignment="Right" Text="0" />
+                </Grid>
+                <Grid>
+                    <TextBlock Text="Dropped" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="StatDroppedText" HorizontalAlignment="Right" Text="0" />
+                </Grid>
+                <Grid>
+                    <TextBlock Text="Buffered" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="StatBufferedText" HorizontalAlignment="Right" Text="0 frames" />
+                </Grid>
+            </StackPanel>
+
+            <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+            <Grid>
+                <TextBlock x:Name="LibVersionText" FontSize="12" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                <Button x:Name="QuitButton" Content="Quit" HorizontalAlignment="Right" Click="QuitButton_Click" />
+            </Grid>
+
+        </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Page>

@@ -1,0 +1,210 @@
+using System.Runtime.InteropServices;
+using Windows.Foundation;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+
+namespace AkiCastWin;
+
+public sealed partial class MainPage : Page
+{
+    private readonly Poller _poller = ((App)Application.Current).SharedPoller;
+    private bool _ready;
+    private bool _suppressVolume;
+    private bool _suppressFixed;
+    private bool _suppressSelection;
+
+    private static readonly SolidColorBrush GrayBrush = new(Microsoft.UI.Colors.Gray);
+    private static readonly SolidColorBrush OrangeBrush = new(Microsoft.UI.Colors.Orange);
+    private static readonly SolidColorBrush GreenBrush = new(Microsoft.UI.Colors.Green);
+    private static readonly SolidColorBrush RedBrush = new(Microsoft.UI.Colors.Red);
+
+    public MainPage()
+    {
+        InitializeComponent();
+        _poller.PropertyChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateUI);
+        DeviceList.ItemsSource = _poller.Devices;
+        LibVersionText.Text = "lib " + _poller.LibVersion;
+        UpdateUI();
+        _ready = true;
+        _ = SafeDiscover();
+    }
+
+    private async Task SafeDiscover()
+    {
+        try { await _poller.DiscoverAsync(); }
+        catch { }
+    }
+
+    public double MeasurePopupHeight()
+    {
+        UpdateLayout();
+        double widthDip = ((App)Application.Current).ContentWidthDip();
+        RootPanel.Measure(new Size(widthDip, double.PositiveInfinity));
+        return RootPanel.DesiredSize.Height;
+    }
+
+    private void UpdateUI()
+    {
+        StatusPillText.Text = _poller.StatusText;
+        StatusPill.Background = _poller.Phase switch
+        {
+            PhaseKind.Connecting => OrangeBrush,
+            PhaseKind.Streaming => GreenBrush,
+            PhaseKind.Error => RedBrush,
+            _ => GrayBrush
+        };
+
+        ErrorBar.IsOpen = _poller.Phase == PhaseKind.Error;
+        if (ErrorBar.IsOpen) ErrorBar.Message = _poller.ErrorMessage;
+
+        bool streaming = _poller.IsStreaming;
+        bool connecting = _poller.IsConnecting;
+        ConnectButton.Content = streaming ? "Disconnect" : connecting ? "Abort" : "Connect";
+        ConnectButton.IsEnabled = connecting
+            || streaming
+            || !string.IsNullOrWhiteSpace(_poller.ManualHost);
+        ConnectButton.Style = streaming || connecting ? null : this.Resources["AccentButtonStyle"] as Style;
+
+        DiscoverButton.IsEnabled = !_poller.Discovering && !streaming && !_poller.IsConnecting;
+        DiscoverProgress.IsActive = _poller.Discovering;
+
+        bool controlsEnabled = !streaming && !_poller.IsConnecting;
+        DeviceList.IsEnabled = controlsEnabled;
+        HostBox.IsEnabled = controlsEnabled;
+        PortBox.IsEnabled = controlsEnabled;
+        if (HostBox.Text != _poller.ManualHost) HostBox.Text = _poller.ManualHost;
+        if (PortBox.Text != _poller.ManualPort) PortBox.Text = _poller.ManualPort;
+
+        EmptyPanel.Visibility = _poller.Devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyTitle.Text = _poller.Discovering ? "Listening for AirPlay receivers…" : "No AirPlay receivers found";
+
+        if (!_suppressSelection)
+        {
+            var selected = DeviceList.SelectedItem as DeviceInfo;
+            if (selected?.Id != _poller.SelectedId)
+            {
+                _suppressSelection = true;
+                DeviceList.SelectedItem = _poller.Devices.FirstOrDefault(d => d.Id == _poller.SelectedId);
+                _suppressSelection = false;
+            }
+        }
+
+        StreamingPanel.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
+        if (!streaming) return;
+
+        HeroLatencyText.Text = _poller.LatencyNowMs.ToString();
+        ReceiverVolumePanel.Visibility = _poller.VolumeReported >= 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_poller.VolumeReported >= 0) ReceiverVolumeText.Text = _poller.VolumeReported.ToString();
+
+        VolumeValueText.Text = ((int)Math.Round(_poller.VolumeValue)).ToString();
+        if (!_suppressVolume && Math.Abs(VolumeSlider.Value - _poller.VolumeValue) > 0.01)
+        {
+            _suppressVolume = true;
+            VolumeSlider.Value = _poller.VolumeValue;
+            _suppressVolume = false;
+        }
+
+        int latencyIndex = _poller.LatencyAuto ? 0 : 1;
+        if (LatencyModes.SelectedIndex != latencyIndex) LatencyModes.SelectedIndex = latencyIndex;
+
+        FixedPanel.Visibility = _poller.LatencyAuto ? Visibility.Collapsed : Visibility.Visible;
+        FixedValueText.Text = $"{(int)Math.Round(_poller.LatencyMs)} ms";
+        if (!_suppressFixed && Math.Abs(FixedSlider.Value - _poller.LatencyMs) > 0.01)
+        {
+            _suppressFixed = true;
+            FixedSlider.Value = _poller.LatencyMs;
+            _suppressFixed = false;
+        }
+
+        if (SystemAudioSwitch.IsOn != _poller.SystemAudioOn) SystemAudioSwitch.IsOn = _poller.SystemAudioOn;
+        if (ToneSwitch.IsOn != _poller.ToneOn) ToneSwitch.IsOn = _poller.ToneOn;
+
+        StatUnderrunsText.Text = _poller.StatUnderruns.ToString();
+        StatDroppedText.Text = _poller.StatDropped.ToString();
+        StatBufferedText.Text = $"{_poller.StatQueued} frames";
+    }
+
+    private void DeviceList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSelection) return;
+        if (DeviceList.SelectedItem is DeviceInfo device) _poller.SelectById(device.Id);
+    }
+
+    private void DiscoverButton_Click(object sender, RoutedEventArgs e) => _ = SafeDiscover();
+
+    private void ConnectButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_poller.IsStreaming || _poller.IsConnecting) _poller.Disconnect();
+        else _poller.Connect();
+    }
+
+    private void HostBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (HostBox.Text != _poller.ManualHost) _poller.ManualHost = HostBox.Text;
+    }
+
+    private void PortBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (PortBox.Text != _poller.ManualPort) _poller.ManualPort = PortBox.Text;
+    }
+
+    private void VolumeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_ready) return;
+        VolumeValueText.Text = ((int)Math.Round(e.NewValue)).ToString();
+        if (_suppressVolume) return;
+        _poller.VolumeValue = e.NewValue;
+        _poller.ApplyVolume();
+    }
+
+    private void VolumeSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        if (!_suppressVolume) _poller.ApplyVolume();
+    }
+
+    private void LatencyModes_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready) return;
+        int index = LatencyModes.SelectedIndex;
+        if (index < 0) return;
+        bool auto = index == 0;
+        if (auto == _poller.LatencyAuto) return;
+        _poller.LatencyAuto = auto;
+        _poller.LatencyModeChanged();
+        UpdateUI();
+    }
+
+    private void FixedSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_ready) return;
+        FixedValueText.Text = $"{(int)Math.Round(e.NewValue)} ms";
+        if (_suppressFixed) return;
+        _poller.LatencyMs = e.NewValue;
+        _poller.ApplyLatency();
+    }
+
+    private void FixedSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        if (!_suppressFixed) _poller.ApplyLatency();
+    }
+
+    private void SystemAudioSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (SystemAudioSwitch.IsOn == _poller.SystemAudioOn) return;
+        _poller.SetSystemAudioOn(SystemAudioSwitch.IsOn);
+    }
+
+    private void ToneSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (ToneSwitch.IsOn == _poller.ToneOn) return;
+        _poller.SetToneOn(ToneSwitch.IsOn);
+    }
+
+    private void QuitButton_Click(object sender, RoutedEventArgs e)
+    {
+        ((App)Application.Current).ExitApp();
+    }
+}
