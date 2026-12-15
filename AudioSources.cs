@@ -1,0 +1,173 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using CommunityToolkit.Mvvm.ComponentModel;
+using NAudio.CoreAudioApi;
+
+namespace AkiCastWin;
+
+public enum SourceKind
+{
+    System,
+    App,
+    Input
+}
+
+public sealed class SourceOption
+{
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+}
+
+public sealed partial class AudioSourceEntry : ObservableObject
+{
+    private SourceKind _kind = SourceKind.System;
+    public SourceKind Kind
+    {
+        get => _kind;
+        set
+        {
+            if (SetProperty(ref _kind, value))
+            {
+                OnPropertyChanged(nameof(KindIndex));
+                OnPropertyChanged(nameof(PickerVisible));
+            }
+        }
+    }
+
+    public int KindIndex
+    {
+        get => (int)_kind;
+        set => Kind = (SourceKind)Math.Clamp(value, 0, 2);
+    }
+
+    public bool PickerVisible => Kind != SourceKind.System;
+
+    private string _targetId = "";
+    public string TargetId
+    {
+        get => _targetId;
+        set => SetProperty(ref _targetId, value);
+    }
+
+    private double _gainPercent = 100;
+    public double GainPercent
+    {
+        get => _gainPercent;
+        set => SetProperty(ref _gainPercent, value);
+    }
+
+    private bool _enabled = true;
+    public bool Enabled
+    {
+        get => _enabled;
+        set => SetProperty(ref _enabled, value);
+    }
+
+    private SourceOption? _selectedOption;
+    public SourceOption? SelectedOption
+    {
+        get => _selectedOption;
+        set
+        {
+            if (SetProperty(ref _selectedOption, value) && value is not null && value.Id != _targetId)
+            {
+                _targetId = value.Id;
+                OnPropertyChanged(nameof(TargetId));
+            }
+        }
+    }
+
+    public ObservableCollection<SourceOption> PickerItems { get; } = new();
+
+    internal readonly Queue<float> PcmQueue = new();
+    private const int MaxQueuedFloats = 44100 * 2;
+
+    internal string Fingerprint => $"{Kind}|{TargetId}";
+
+    internal void Enqueue(float[] samples)
+    {
+        lock (PcmQueue)
+        {
+            foreach (var s in samples) PcmQueue.Enqueue(s);
+            int excess = PcmQueue.Count - MaxQueuedFloats;
+            if (excess > 0)
+            {
+                excess += excess & 1;
+                for (int i = 0; i < excess; i++) PcmQueue.Dequeue();
+            }
+        }
+    }
+
+    internal int DequeueInto(float[] dst, int count)
+    {
+        lock (PcmQueue)
+        {
+            int n = 0;
+            while (n < count && PcmQueue.Count > 0)
+            {
+                dst[n++] = PcmQueue.Dequeue();
+            }
+            return n;
+        }
+    }
+
+    internal void ClearQueue()
+    {
+        lock (PcmQueue) PcmQueue.Clear();
+    }
+}
+
+internal static class AudioDeviceLister
+{
+    private static readonly MMDeviceEnumerator SharedEnumerator = new();
+
+    public static (List<SourceOption> Options, Dictionary<string, MMDevice> Devices) ListInputs()
+    {
+        var options = new List<SourceOption>();
+        var devices = new Dictionary<string, MMDevice>();
+        try
+        {
+            foreach (var device in SharedEnumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+            {
+                devices[device.ID] = device;
+                string label;
+                try { label = device.FriendlyName; }
+                catch { label = device.ID; }
+                options.Add(new SourceOption { Id = device.ID, Label = label });
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"list inputs failed: {ex.Message}");
+        }
+        return (options, devices);
+    }
+
+    public static List<SourceOption> ListApps()
+    {
+        var options = new List<SourceOption>();
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var render = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Console);
+            var sessions = render.AudioSessionManager.Sessions;
+            var seen = new HashSet<uint>();
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                uint pid;
+                try { pid = sessions[i].GetProcessID; }
+                catch { continue; }
+                if (pid == 0 || !seen.Add(pid)) continue;
+                string name;
+                try { name = Process.GetProcessById((int)pid).ProcessName + ".exe"; }
+                catch { name = "PID " + pid; }
+                options.Add(new SourceOption { Id = pid.ToString(), Label = $"{name} ({pid})" });
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"list apps failed: {ex.Message}");
+        }
+        return options;
+    }
+}

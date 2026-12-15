@@ -28,6 +28,7 @@ public sealed partial class MainPage : Page
         DeviceList.ItemsSource = _poller.Devices;
         LibVersionText.Text = "lib " + _poller.LibVersion;
         UpdateUI();
+        _ = _poller.RefreshPickersAsync();
         _ready = true;
         _ = SafeDiscover();
     }
@@ -62,11 +63,12 @@ public sealed partial class MainPage : Page
 
         bool streaming = _poller.IsStreaming;
         bool connecting = _poller.IsConnecting;
-        ConnectButton.Content = streaming ? "Disconnect" : connecting ? "Abort" : "Connect";
+        ConnectButton.Content = connecting ? "Abort" : "Connect";
         ConnectButton.IsEnabled = connecting
-            || streaming
             || !string.IsNullOrWhiteSpace(_poller.ManualHost);
-        ConnectButton.Style = streaming || connecting ? null : this.Resources["AccentButtonStyle"] as Style;
+        ConnectButton.Style = connecting ? null : this.Resources["AccentButtonStyle"] as Style;
+        DisconnectedPanel.Visibility = streaming ? Visibility.Collapsed : Visibility.Visible;
+        ConnectedNameText.Text = _poller.ConnectedDeviceName;
 
         DiscoverButton.IsEnabled = !_poller.Discovering && !streaming && !_poller.IsConnecting;
         DiscoverProgress.IsActive = _poller.Discovering;
@@ -119,8 +121,6 @@ public sealed partial class MainPage : Page
             _suppressFixed = false;
         }
 
-        if (SystemAudioSwitch.IsOn != _poller.SystemAudioOn) SystemAudioSwitch.IsOn = _poller.SystemAudioOn;
-        if (ToneSwitch.IsOn != _poller.ToneOn) ToneSwitch.IsOn = _poller.ToneOn;
 
         StatUnderrunsText.Text = _poller.StatUnderruns.ToString();
         StatDroppedText.Text = _poller.StatDropped.ToString();
@@ -137,8 +137,22 @@ public sealed partial class MainPage : Page
 
     private void ConnectButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_poller.IsStreaming || _poller.IsConnecting) _poller.Disconnect();
+        if (_poller.IsConnecting) _poller.Disconnect();
         else _poller.Connect();
+    }
+
+    private void DisconnectButton_Click(object sender, RoutedEventArgs e) => _poller.Disconnect();
+
+    private void AddSourceButton_Click(object sender, RoutedEventArgs e) => _poller.AddSource();
+
+    private void RemoveSource_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: AudioSourceEntry entry }) _poller.RemoveSource(entry);
+    }
+
+    private void GainSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        _poller.PersistState();
     }
 
     private void HostBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -189,18 +203,6 @@ public sealed partial class MainPage : Page
     private void FixedSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
     {
         if (!_suppressFixed) _poller.ApplyLatency();
-    }
-
-    private void SystemAudioSwitch_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (SystemAudioSwitch.IsOn == _poller.SystemAudioOn) return;
-        _poller.SetSystemAudioOn(SystemAudioSwitch.IsOn);
-    }
-
-    private void ToneSwitch_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (ToneSwitch.IsOn == _poller.ToneOn) return;
-        _poller.SetToneOn(ToneSwitch.IsOn);
     }
 
     private void QuitButton_Click(object sender, RoutedEventArgs e)

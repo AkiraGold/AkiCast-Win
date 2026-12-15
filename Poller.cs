@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CommunityToolkit.Mvvm.ComponentModel;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
 
 namespace AkiCastWin;
 
@@ -38,8 +40,16 @@ public sealed partial class Poller : ObservableObject
     private IntPtr _ctx = IntPtr.Zero;
     private int _connectGen;
     private int _connectInFlightGen;
-    private ToneFeeder? _feeder;
-    private SystemAudioCapture? _capture;
+    private sealed class WorkerHandle
+    {
+        public required ISourceWorker Worker { get; init; }
+        public required string Fingerprint { get; init; }
+    }
+
+    private readonly Dictionary<AudioSourceEntry, WorkerHandle> _workers = new();
+    private MixerFeeder? _mixer;
+    private Dictionary<string, NAudio.CoreAudioApi.MMDevice> _inputDevices = new();
+    private volatile IReadOnlyList<AudioSourceEntry> _mixerSnapshot = Array.Empty<AudioSourceEntry>();
     private CancellationTokenSource? _statsCts;
     private Lib.DiscoverFn? _discoverFn;
 
@@ -96,11 +106,14 @@ public sealed partial class Poller : ObservableObject
     private string _errorMessage = "";
     public string ErrorMessage { get => _errorMessage; set => SetProperty(ref _errorMessage, value); }
 
-    private bool _toneOn;
-    public bool ToneOn { get => _toneOn; set => SetProperty(ref _toneOn, value); }
+    public ObservableCollection<AudioSourceEntry> Sources { get; } = new();
 
-    private bool _systemAudioOn;
-    public bool SystemAudioOn { get => _systemAudioOn; set => SetProperty(ref _systemAudioOn, value); }
+    public ObservableCollection<SourceOption> AvailableApps { get; } = new();
+
+    public ObservableCollection<SourceOption> AvailableInputs { get; } = new();
+
+    private string _connectedDeviceName = "";
+    public string ConnectedDeviceName { get => _connectedDeviceName; set => SetProperty(ref _connectedDeviceName, value); }
 
     private double _volumeValue = 34;
     public double VolumeValue { get => _volumeValue; set => SetProperty(ref _volumeValue, value); }
@@ -132,6 +145,26 @@ public sealed partial class Poller : ObservableObject
     {
         _ui = SynchronizationContext.Current;
         _selfHandle = GCHandle.Alloc(this);
+        Sources.CollectionChanged += (_, e) =>
+        {
+            if (e.OldItems is not null)
+            {
+                foreach (AudioSourceEntry entry in e.OldItems)
+                {
+                    entry.PropertyChanged -= OnEntryChanged;
+                    StopWorker(entry);
+                }
+            }
+            if (e.NewItems is not null)
+            {
+                foreach (AudioSourceEntry entry in e.NewItems)
+                {
+                    entry.PropertyChanged += OnEntryChanged;
+                }
+            }
+            ReconcileWorkers();
+            SaveState();
+        };
         LoadState();
     }
 
@@ -144,11 +177,19 @@ public sealed partial class Poller : ObservableObject
     private static string StatePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AkiCast", "state.json");
 
+    private sealed class PersistedSource
+    {
+        public string Kind { get; set; } = "System";
+        public string TargetId { get; set; } = "";
+        public double GainPercent { get; set; } = 100;
+        public bool Enabled { get; set; } = true;
+    }
+
     private sealed class PersistedState
     {
         public List<DeviceInfo> Devices { get; set; } = new();
         public string? SelectedId { get; set; }
-        public bool SystemAudio { get; set; }
+        public List<PersistedSource> Sources { get; set; } = new();
     }
 
     private void LoadState()
@@ -156,10 +197,32 @@ public sealed partial class Poller : ObservableObject
         try
         {
             if (!File.Exists(StatePath)) return;
-            var state = JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(StatePath));
+            var text = File.ReadAllText(StatePath);
+            bool legacySystemAudio = false;
+            try
+            {
+                using var doc = JsonDocument.Parse(text);
+                legacySystemAudio = doc.RootElement.TryGetProperty("SystemAudio", out var v)
+                    && v.ValueKind == JsonValueKind.True;
+            }
+            catch { }
+            var state = JsonSerializer.Deserialize<PersistedState>(text);
             if (state is null) return;
             foreach (var device in state.Devices) Devices.Add(device);
-            SystemAudioOn = state.SystemAudio;
+            foreach (var src in state.Sources)
+            {
+                Sources.Add(new AudioSourceEntry
+                {
+                    Kind = Enum.TryParse<SourceKind>(src.Kind, out var kind) ? kind : SourceKind.System,
+                    TargetId = src.TargetId,
+                    GainPercent = src.GainPercent,
+                    Enabled = src.Enabled
+                });
+            }
+            if (Sources.Count == 0 && legacySystemAudio)
+            {
+                Sources.Add(new AudioSourceEntry { Kind = SourceKind.System, Enabled = true });
+            }
             if (state.SelectedId is not null)
             {
                 var dev = Devices.FirstOrDefault(d => d.Id == state.SelectedId);
@@ -185,7 +248,13 @@ public sealed partial class Poller : ObservableObject
             {
                 Devices = Devices.ToList(),
                 SelectedId = SelectedId,
-                SystemAudio = SystemAudioOn
+                Sources = Sources.Select(e => new PersistedSource
+                {
+                    Kind = e.Kind.ToString(),
+                    TargetId = e.TargetId,
+                    GainPercent = e.GainPercent,
+                    Enabled = e.Enabled
+                }).ToList()
             };
             Directory.CreateDirectory(Path.GetDirectoryName(StatePath)!);
             File.WriteAllText(StatePath, JsonSerializer.Serialize(state));
@@ -270,8 +339,6 @@ public sealed partial class Poller : ObservableObject
         ushort port = ushort.TryParse(ManualPort, out var parsed) ? parsed : (ushort)7000;
         Phase = PhaseKind.Connecting;
         ErrorMessage = "";
-        bool wantTone = ToneOn;
-        bool wantSystem = SystemAudioOn;
         bool useAuto = LatencyAuto;
         uint fixedMs = (uint)LatencyMs;
         int gen = ++_connectGen;
@@ -313,11 +380,14 @@ public sealed partial class Poller : ObservableObject
                 if (rc == 0)
                 {
                     Phase = PhaseKind.Streaming;
+                    ConnectedDeviceName = SelectedId is not null
+                        ? Devices.FirstOrDefault(d => d.Id == SelectedId)?.DisplayName ?? host
+                        : host;
                     int v = Lib.akicast_get_volume(c);
                     if (v >= 0) VolumeValue = v;
                     StartStatsLoop();
-                    if (wantSystem) StartSystemAudio();
-                    else if (wantTone) StartTone();
+                    StartMixer();
+                    ReconcileWorkers();
                 }
                 else
                 {
@@ -341,9 +411,7 @@ public sealed partial class Poller : ObservableObject
 
     private void CleanupConnection()
     {
-        StopSystemAudio();
-        _feeder?.Stop();
-        _feeder = null;
+        StopMixerAndWorkers();
         _statsCts?.Cancel();
         _statsCts?.Dispose();
         _statsCts = null;
@@ -385,76 +453,176 @@ public sealed partial class Poller : ObservableObject
         });
     }
 
-    public void SetToneOn(bool on)
+    public void PersistState() => SaveState();
+
+    public void AddSource()
     {
-        if (on && SystemAudioOn) SetSystemAudioOn(false);
-        ToneOn = on;
-        if (on)
+        Sources.Add(new AudioSourceEntry { Kind = SourceKind.System, Enabled = true });
+    }
+
+    public void RemoveSource(AudioSourceEntry entry)
+    {
+        Sources.Remove(entry);
+    }
+
+    public async Task RefreshPickersAsync()
+    {
+        var (inputs, devices) = await Task.Run(AudioDeviceLister.ListInputs);
+        var apps = await Task.Run(AudioDeviceLister.ListApps);
+        Post(() =>
         {
-            if (IsStreaming) StartTone();
+            _inputDevices = devices;
+            AvailableInputs.Clear();
+            foreach (var option in inputs) AvailableInputs.Add(option);
+            AvailableApps.Clear();
+            foreach (var option in apps) AvailableApps.Add(option);
+            foreach (var entry in Sources) RefreshEntryPicker(entry);
+        });
+    }
+
+    private void RefreshEntryPicker(AudioSourceEntry entry)
+    {
+        var source = entry.Kind switch
+        {
+            SourceKind.App => AvailableApps,
+            SourceKind.Input => AvailableInputs,
+            _ => null
+        };
+        entry.PickerItems.Clear();
+        if (source is not null)
+        {
+            foreach (var option in source) entry.PickerItems.Add(option);
         }
-        else
+        entry.SelectedOption = entry.PickerItems.FirstOrDefault(o => o.Id == entry.TargetId);
+    }
+
+    private void OnEntryChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (sender is not AudioSourceEntry entry) return;
+        if (e.PropertyName == nameof(AudioSourceEntry.Kind) || e.PropertyName == nameof(AudioSourceEntry.KindIndex))
         {
-            _feeder?.Stop();
-            _feeder = null;
+            RefreshEntryPicker(entry);
+            if (entry.Kind == SourceKind.App || entry.Kind == SourceKind.Input)
+            {
+                _ = RefreshPickersAsync();
+            }
+        }
+        if (e.PropertyName is nameof(AudioSourceEntry.Kind) or nameof(AudioSourceEntry.TargetId)
+            or nameof(AudioSourceEntry.Enabled))
+        {
+            ReconcileWorkers();
+            SaveState();
         }
     }
 
-    private void StartTone()
+    private void StartMixer()
     {
-        if (_ctx == IntPtr.Zero || _feeder is not null) return;
-        var feeder = new ToneFeeder(_ctx, PushPcm);
-        _feeder = feeder;
-        feeder.Start();
+        if (_mixer is not null) return;
+        _mixer = new MixerFeeder(() => _mixerSnapshot, PushPcm);
+        _mixer.Start();
     }
 
-    public void SetSystemAudioOn(bool on)
+    private void StopMixerAndWorkers()
     {
-        SystemAudioOn = on;
-        AppLog.Write($"system audio on={on} streaming={IsStreaming}");
-        SaveState();
-        if (on)
+        _mixer?.Stop();
+        _mixer = null;
+        StopAllWorkers();
+    }
+
+    private void StopAllWorkers()
+    {
+        foreach (var handle in _workers.Values) handle.Worker.Stop();
+        _workers.Clear();
+        foreach (var entry in Sources) entry.ClearQueue();
+    }
+
+    private void StopWorker(AudioSourceEntry entry)
+    {
+        if (_workers.Remove(entry, out var handle))
         {
-            if (ToneOn) SetToneOn(false);
-            if (IsStreaming) StartSystemAudio();
-        }
-        else
-        {
-            StopSystemAudio();
+            handle.Worker.Stop();
+            entry.ClearQueue();
         }
     }
 
-    private void StartSystemAudio()
+    private void ReconcileWorkers()
     {
-        if (_ctx == IntPtr.Zero || _capture is not null) return;
-        var cap = new SystemAudioCapture(PushPcm, msg => { AppLog.Write($"system audio stopped: {msg}"); Post(() => FailSystemAudio()); });
-        _capture = cap;
+        _mixerSnapshot = Sources.Where(e => e.Enabled).ToList();
+        if (!IsStreaming)
+        {
+            StopAllWorkers();
+            return;
+        }
+        foreach (var entry in _workers.Keys.ToList())
+        {
+            if (!entry.Enabled || !_workers[entry].Fingerprint.Equals(entry.Fingerprint, StringComparison.Ordinal))
+            {
+                StopWorker(entry);
+            }
+        }
+        foreach (var entry in Sources)
+        {
+            if (entry.Enabled && !_workers.ContainsKey(entry))
+            {
+                StartWorker(entry);
+            }
+        }
+    }
+
+    private void StartWorker(AudioSourceEntry entry)
+    {
+        ISourceWorker worker;
         try
         {
-            cap.Start();
-            AppLog.Write("system audio started");
+            worker = entry.Kind switch
+            {
+                SourceKind.App => CreateAppWorker(entry),
+                SourceKind.Input => CreateInputWorker(entry),
+                _ => new WasapiDeviceCapture(new WasapiLoopbackCapture(),
+                    samples => entry.Enqueue(samples),
+                    msg => OnWorkerError(entry, msg))
+            };
+            worker.Start();
         }
         catch (Exception ex)
         {
-            AppLog.Write($"system audio start failed: {ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}");
-            FailSystemAudio();
+            AppLog.Write($"source start failed kind={entry.Kind} target={entry.TargetId}: {ex.Message}");
+            Post(() => entry.Enabled = false);
+            return;
         }
+        _workers[entry] = new WorkerHandle { Worker = worker, Fingerprint = entry.Fingerprint };
+        AppLog.Write($"source started kind={entry.Kind} target={entry.TargetId}");
     }
 
-    private void FailSystemAudio()
+    private ISourceWorker CreateInputWorker(AudioSourceEntry entry)
     {
-        if (!IsStreaming) return;
-        SystemAudioOn = false;
-        SaveState();
-        CleanupConnection();
-        ErrorMessage = "System audio failed to start.";
-        Phase = PhaseKind.Error;
+        if (!_inputDevices.TryGetValue(entry.TargetId, out var device))
+        {
+            throw new InvalidOperationException($"input device not found: {entry.TargetId}");
+        }
+        return new WasapiDeviceCapture(new WasapiCapture(device),
+            samples => entry.Enqueue(samples),
+            msg => OnWorkerError(entry, msg));
     }
 
-    private void StopSystemAudio()
+    private ISourceWorker CreateAppWorker(AudioSourceEntry entry)
     {
-        _capture?.Stop();
-        _capture = null;
+        if (!uint.TryParse(entry.TargetId, out uint pid) || pid == 0)
+        {
+            throw new InvalidOperationException($"invalid app pid: {entry.TargetId}");
+        }
+        return new ProcessLoopbackCapture(pid,
+            samples => entry.Enqueue(samples),
+            msg => OnWorkerError(entry, msg));
+    }
+
+    private void OnWorkerError(AudioSourceEntry entry, string message)
+    {
+        AppLog.Write($"source stopped kind={entry.Kind} target={entry.TargetId}: {message}");
+        Post(() =>
+        {
+            if (entry.Enabled) entry.Enabled = false;
+        });
     }
 
     private void PushPcm(short[] samples)
@@ -554,58 +722,78 @@ public sealed partial class Poller : ObservableObject
     }
 }
 
-internal sealed class ToneFeeder
+internal sealed class MixerFeeder
 {
-    private readonly IntPtr _ctx;
+    private readonly Func<IReadOnlyList<AudioSourceEntry>> _sources;
     private readonly Action<short[]> _push;
     private Thread? _thread;
-    private CancellationTokenSource? _cts;
+    private volatile bool _stop;
 
-    public ToneFeeder(IntPtr ctx, Action<short[]> push)
+    public MixerFeeder(Func<IReadOnlyList<AudioSourceEntry>> sources, Action<short[]> push)
     {
-        _ctx = ctx;
+        _sources = sources;
         _push = push;
     }
 
     public void Start()
     {
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
-        _thread = new Thread(() => Run(ct)) { IsBackground = true, Name = "AkiCastTone" };
+        _stop = false;
+        _thread = new Thread(Run) { IsBackground = true, Name = "AkiCastMixer" };
         _thread.Start();
     }
 
     public void Stop()
     {
-        _cts?.Cancel();
+        _stop = true;
         _thread?.Join(2000);
         _thread = null;
-        _cts?.Dispose();
-        _cts = null;
     }
 
-    private void Run(CancellationToken ct)
+    private void Run()
     {
-        double angle = 0;
-        double step = 2.0 * Math.PI * 440.0 / 44100.0;
-        long sent = 0;
-        var start = Stopwatch.StartNew();
-        var buf = new short[352 * 2];
-        while (!ct.IsCancellationRequested)
+        var mix = new float[512];
+        var tmp = new float[512];
+        var output = new short[512];
+        long blockTicks = Stopwatch.Frequency * 256 / 44100;
+        long nextDue = Stopwatch.GetTimestamp();
+        while (!_stop)
         {
-            for (int i = 0; i < 352; i++)
+            Array.Clear(mix);
+            bool any = false;
+            foreach (var entry in _sources())
             {
-                var s = (short)(Math.Sin(angle) * 0.2 * 32767.0);
-                buf[2 * i] = s;
-                buf[2 * i + 1] = s;
-                angle += step;
-                if (angle > 2.0 * Math.PI) angle -= 2.0 * Math.PI;
+                if (!entry.Enabled) continue;
+                int n = entry.DequeueInto(tmp, tmp.Length);
+                if (n == 0) continue;
+                any = true;
+                float gain = (float)(entry.GainPercent / 100.0);
+                for (int i = 0; i < n; i++)
+                {
+                    mix[i] += tmp[i] * gain;
+                }
             }
-            _push(buf);
-            sent += 352;
-            double dueMs = sent * 1000.0 / 44100.0;
-            double remaining = dueMs - start.Elapsed.TotalMilliseconds;
-            if (remaining > 0) Thread.Sleep((int)Math.Min(remaining, 50));
+            if (!any)
+            {
+                nextDue = Stopwatch.GetTimestamp();
+                Thread.Sleep(5);
+                continue;
+            }
+            for (int i = 0; i < mix.Length; i++)
+            {
+                double v = Math.Clamp(mix[i], -1.0, 1.0);
+                output[i] = (short)(v * 32767);
+            }
+            _push(output);
+            nextDue += blockTicks;
+            long remaining = nextDue - Stopwatch.GetTimestamp();
+            if (remaining > Stopwatch.Frequency / 10)
+            {
+                nextDue = Stopwatch.GetTimestamp() + blockTicks;
+            }
+            else if (remaining > 0)
+            {
+                Thread.Sleep((int)Math.Min(remaining * 1000 / Stopwatch.Frequency, 50));
+            }
         }
     }
 }

@@ -25,6 +25,7 @@
 
             <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="False" />
 
+            <StackPanel x:Name="DisconnectedPanel" Spacing="14">
             <Grid>
                 <TextBlock Text="Receiver" FontSize="12" FontWeight="SemiBold"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
@@ -65,79 +66,114 @@
                 <TextBox x:Name="PortBox" Grid.Column="2" Width="72" PlaceholderText="7000" TextChanged="PortBox_TextChanged" />
                 <Button x:Name="ConnectButton" Grid.Column="3" Content="Connect" Click="ConnectButton_Click" />
             </Grid>
+            </StackPanel>
 
             <StackPanel x:Name="StreamingPanel" Spacing="14" Visibility="Collapsed">
                 <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
 
                 <Grid>
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock x:Name="HeroLatencyText" Text="0" FontSize="34" FontWeight="SemiBold" />
-                        <TextBlock Text="ms effective latency" FontSize="12" VerticalAlignment="Bottom" Margin="0,0,0,6"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </StackPanel>
-                    <StackPanel x:Name="ReceiverVolumePanel" HorizontalAlignment="Right" Spacing="2">
-                        <TextBlock x:Name="ReceiverVolumeText" Text="0" FontSize="20" FontWeight="SemiBold"
-                                   HorizontalAlignment="Right" TextAlignment="Right" />
-                        <TextBlock Text="Receiver volume" FontSize="12" HorizontalAlignment="Right"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </StackPanel>
+                    <TextBlock VerticalAlignment="Center" TextWrapping="Wrap">
+                        <Run Text="Connected to" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Run x:Name="ConnectedNameText" FontWeight="SemiBold" />
+                    </TextBlock>
+                    <Button x:Name="DisconnectButton" Content="Disconnect" HorizontalAlignment="Right" Click="DisconnectButton_Click" />
                 </Grid>
 
-                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
-
-                <TextBlock Text="Output" FontSize="12" FontWeight="SemiBold"
+                <TextBlock Text="Audio sources" FontSize="12" FontWeight="SemiBold"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-                <Grid>
-                    <TextBlock Text="Volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="VolumeValueText" HorizontalAlignment="Right" Text="34" />
-                </Grid>
-                <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <SymbolIcon Symbol="Mute" VerticalAlignment="Center" />
-                    <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1" TickFrequency="10"
-                            ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted" />
-                    <SymbolIcon Symbol="Volume" Grid.Column="2" VerticalAlignment="Center" />
-                </Grid>
+                <ItemsRepeater x:Name="SourcesList" ItemsSource="{x:Bind _poller.Sources}">
+                    <ItemsRepeater.ItemTemplate>
+                        <DataTemplate x:DataType="local:AudioSourceEntry">
+                            <Grid ColumnSpacing="6" Margin="0,3">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="118" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="110" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ToggleSwitch Grid.Column="0" IsOn="{x:Bind Enabled, Mode=TwoWay}" MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
+                                <ComboBox Grid.Column="1" SelectedIndex="{x:Bind KindIndex, Mode=TwoWay}" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="System" />
+                                    <ComboBoxItem Content="Application" />
+                                    <ComboBoxItem Content="Input" />
+                                </ComboBox>
+                                <ComboBox Grid.Column="2" ItemsSource="{x:Bind PickerItems}" DisplayMemberPath="Label"
+                                          SelectedItem="{x:Bind SelectedOption, Mode=TwoWay}"
+                                          Visibility="{x:Bind PickerVisible}" VerticalAlignment="Center" />
+                                <Slider Grid.Column="3" Minimum="0" Maximum="200" StepFrequency="1"
+                                        Value="{x:Bind GainPercent, Mode=TwoWay}" VerticalAlignment="Center"
+                                        ManipulationCompleted="GainSlider_ManipulationCompleted" />
+                                <Button Grid.Column="4" Content="✕" Click="RemoveSource_Click" Tag="{x:Bind}" VerticalAlignment="Center" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
 
-                <RadioButtons x:Name="LatencyModes" Header="Latency" MaxColumns="2" SelectedIndex="0"
-                              SelectionChanged="LatencyModes_SelectionChanged">
-                    <RadioButton Content="Auto" />
-                    <RadioButton Content="Fixed" />
-                </RadioButtons>
+                <Button x:Name="AddSourceButton" Content="+ Add source" Click="AddSourceButton_Click" HorizontalAlignment="Left" />
 
-                <StackPanel x:Name="FixedPanel" Spacing="4" Visibility="Collapsed">
-                    <Grid>
-                        <TextBlock Text="Fixed latency" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock x:Name="FixedValueText" HorizontalAlignment="Right" Text="100 ms" />
-                    </Grid>
-                    <Slider x:Name="FixedSlider" Minimum="32" Maximum="1000" StepFrequency="1" TickFrequency="100"
-                            ValueChanged="FixedSlider_ValueChanged" ManipulationCompleted="FixedSlider_ManipulationCompleted" />
-                </StackPanel>
+                <Expander Header="Stream" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="10" Margin="0,8,0,0">
+                        <Grid>
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <TextBlock x:Name="HeroLatencyText" Text="0" FontSize="34" FontWeight="SemiBold" />
+                                <TextBlock Text="ms effective latency" FontSize="12" VerticalAlignment="Bottom" Margin="0,0,0,6"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <StackPanel x:Name="ReceiverVolumePanel" HorizontalAlignment="Right" Spacing="2">
+                                <TextBlock x:Name="ReceiverVolumeText" Text="0" FontSize="20" FontWeight="SemiBold"
+                                           HorizontalAlignment="Right" TextAlignment="Right" />
+                                <TextBlock Text="Receiver volume" FontSize="12" HorizontalAlignment="Right"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </Grid>
 
-                <ToggleSwitch x:Name="SystemAudioSwitch" Header="System audio" Toggled="SystemAudioSwitch_Toggled" />
-                <ToggleSwitch x:Name="ToneSwitch" Header="Test tone" Toggled="ToneSwitch_Toggled" />
+                        <Grid>
+                            <TextBlock Text="Volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="VolumeValueText" HorizontalAlignment="Right" Text="34" />
+                        </Grid>
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <SymbolIcon Symbol="Mute" VerticalAlignment="Center" />
+                            <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
+                                    ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted" />
+                            <SymbolIcon Symbol="Volume" Grid.Column="2" VerticalAlignment="Center" />
+                        </Grid>
 
-                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                        <RadioButtons x:Name="LatencyModes" Header="Latency" MaxColumns="2" SelectedIndex="0"
+                                      SelectionChanged="LatencyModes_SelectionChanged">
+                            <RadioButton Content="Auto" />
+                            <RadioButton Content="Fixed" />
+                        </RadioButtons>
 
-                <TextBlock Text="Stream" FontSize="12" FontWeight="SemiBold"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <Grid>
-                    <TextBlock Text="Silence insertions" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="StatUnderrunsText" HorizontalAlignment="Right" Text="0" />
-                </Grid>
-                <Grid>
-                    <TextBlock Text="Dropped" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="StatDroppedText" HorizontalAlignment="Right" Text="0" />
-                </Grid>
-                <Grid>
-                    <TextBlock Text="Buffered" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="StatBufferedText" HorizontalAlignment="Right" Text="0 frames" />
-                </Grid>
+                        <StackPanel x:Name="FixedPanel" Spacing="4" Visibility="Collapsed">
+                            <Grid>
+                                <TextBlock Text="Fixed latency" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Name="FixedValueText" HorizontalAlignment="Right" Text="100 ms" />
+                            </Grid>
+                            <Slider x:Name="FixedSlider" Minimum="32" Maximum="1000" StepFrequency="1"
+                                    ValueChanged="FixedSlider_ValueChanged" ManipulationCompleted="FixedSlider_ManipulationCompleted" />
+                        </StackPanel>
+
+                        <Grid>
+                            <TextBlock Text="Silence insertions" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="StatUnderrunsText" HorizontalAlignment="Right" Text="0" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="Dropped" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="StatDroppedText" HorizontalAlignment="Right" Text="0" />
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="Buffered" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="StatBufferedText" HorizontalAlignment="Right" Text="0 frames" />
+                        </Grid>
+                    </StackPanel>
+                </Expander>
             </StackPanel>
 
             <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
