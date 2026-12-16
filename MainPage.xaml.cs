@@ -104,7 +104,7 @@ public sealed partial class MainPage : Page
         ReceiverVolumePanel.Visibility = _poller.VolumeReported >= 0 ? Visibility.Visible : Visibility.Collapsed;
         if (_poller.VolumeReported >= 0) ReceiverVolumeText.Text = _poller.VolumeReported.ToString();
 
-        VolumeValueText.Text = ((int)Math.Round(_poller.VolumeValue)).ToString();
+        VolumeValueText.Text = $"{(int)Math.Round(_poller.VolumeValue)}%";
         if (!_suppressVolume && Math.Abs(VolumeSlider.Value - _poller.VolumeValue) > 0.01)
         {
             _suppressVolume = true;
@@ -171,7 +171,7 @@ public sealed partial class MainPage : Page
     private void VolumeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (!_ready) return;
-        VolumeValueText.Text = ((int)Math.Round(e.NewValue)).ToString();
+        VolumeValueText.Text = $"{(int)Math.Round(e.NewValue)}%";
         if (_suppressVolume) return;
         _poller.VolumeValue = e.NewValue;
         _poller.ApplyVolume();

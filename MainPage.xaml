@@ -82,20 +82,20 @@
                 </Grid>
 
 
-                <Grid>
-                    <TextBlock Text="Master volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="VolumeValueText" HorizontalAlignment="Right" Text="34" />
-                </Grid>
-                <Grid ColumnSpacing="8">
+                <TextBlock Text="Master volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Grid ColumnSpacing="10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="44" />
                     </Grid.ColumnDefinitions>
-                    <SymbolIcon Symbol="Mute" VerticalAlignment="Center" />
+                    <SymbolIcon Symbol="Volume" VerticalAlignment="Center" />
                     <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
-                            ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted" />
-                    <SymbolIcon Symbol="Volume" Grid.Column="2" VerticalAlignment="Center" />
+                            ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted"
+                            VerticalAlignment="Center" />
+                    <TextBlock x:Name="VolumeValueText" Grid.Column="2" Text="34%" TextAlignment="Right"
+                               VerticalAlignment="Center"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </Grid>
 
                 <TextBlock Text="Audio sources" FontSize="12" FontWeight="SemiBold"

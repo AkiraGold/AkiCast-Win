@@ -128,6 +128,7 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
     private ResamplePump? _pump;
     private float[] _scratch = new float[8192];
     private bool _stopped;
+    private IDisposable? _boost;
 
     public WasapiDeviceCapture(IWaveIn capture, SamplesSink onFloats, Action<string> onError)
     {
@@ -163,11 +164,14 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (_pump is null) return;
+        _boost ??= Perf.BoostAudioThread();
         _pump.Push(PcmConvert.ToFloats(e.Buffer.AsSpan(0, e.BytesRecorded), _capture.WaveFormat, ref _scratch));
     }
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
+        _boost?.Dispose();
+        _boost = null;
         if (e.Exception is not null) _onError(e.Exception.Message);
     }
 }
