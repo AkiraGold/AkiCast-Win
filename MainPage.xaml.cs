@@ -28,7 +28,7 @@ public sealed partial class MainPage : Page
         StreamExpander.Expanding += (_, _) => DispatcherQueue.TryEnqueue(() => ((App)Application.Current).RefitPopup());
         StreamExpander.Collapsed += (_, _) => DispatcherQueue.TryEnqueue(() => ((App)Application.Current).RefitPopup());
         DeviceList.ItemsSource = _poller.Devices;
-        LibVersionText.Text = "lib " + _poller.LibVersion;
+        LibVersionText.Text = "AkiCast-lib v" + _poller.LibVersion;
         UpdateUI();
         _ = _poller.RefreshPickersAsync();
         _ready = true;

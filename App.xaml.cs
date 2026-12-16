@@ -191,7 +191,6 @@ public partial class App : Application
     {
         var app = (App)Microsoft.UI.Xaml.Application.Current;
         if (!app._popupVisible) return;
-        if (AppLog.Enabled) return; /* keep popup up while debugging / load-testing */
         var fg = GetForegroundWindow();
         if (fg == IntPtr.Zero || fg == MainWindow.FindOwnWindow()) return;
         app._popupVisible = false;
@@ -211,6 +210,7 @@ public partial class App : Application
 
     public void ExitApp()
     {
+        try { SharedPoller?.Disconnect(); } catch { }
         if (_winEventHook != IntPtr.Zero)
         {
             UnhookWindowsEventHook(_winEventHook);
