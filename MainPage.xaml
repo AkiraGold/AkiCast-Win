@@ -12,6 +12,7 @@
         <ScrollViewer BorderThickness="0">
         <StackPanel x:Name="RootPanel" Padding="20" Spacing="14">
 
+          <StackPanel Spacing="6">
             <Grid>
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                     <Image Width="20" Height="20" Source="Assets/AppIcon.ico" />
@@ -24,6 +25,7 @@
             </Grid>
 
             <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="False" />
+          </StackPanel>
 
             <StackPanel x:Name="DisconnectedPanel" Spacing="14">
             <Grid>
@@ -79,46 +81,89 @@
                     <Button x:Name="DisconnectButton" Content="Disconnect" HorizontalAlignment="Right" Click="DisconnectButton_Click" />
                 </Grid>
 
+
+                <Grid>
+                    <TextBlock Text="Master volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="VolumeValueText" HorizontalAlignment="Right" Text="34" />
+                </Grid>
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <SymbolIcon Symbol="Mute" VerticalAlignment="Center" />
+                    <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
+                            ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted" />
+                    <SymbolIcon Symbol="Volume" Grid.Column="2" VerticalAlignment="Center" />
+                </Grid>
+
                 <TextBlock Text="Audio sources" FontSize="12" FontWeight="SemiBold"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                 <ItemsRepeater x:Name="SourcesList" ItemsSource="{x:Bind _poller.Sources}">
                     <ItemsRepeater.ItemTemplate>
                         <DataTemplate x:DataType="local:AudioSourceEntry">
-                            <Grid ColumnSpacing="6" Margin="0,3">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="118" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="110" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <ToggleSwitch Grid.Column="0" IsOn="{x:Bind Enabled, Mode=TwoWay}" MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
-                                <ComboBox Grid.Column="1" SelectedIndex="{x:Bind KindIndex, Mode=TwoWay}" VerticalAlignment="Center">
-                                    <ComboBoxItem Content="System" />
-                                    <ComboBoxItem Content="Application" />
-                                    <ComboBoxItem Content="Input" />
-                                </ComboBox>
-                                <ComboBox Grid.Column="2" ItemsSource="{x:Bind PickerItems}" DisplayMemberPath="Label"
-                                          SelectedItem="{x:Bind SelectedOption, Mode=TwoWay}"
-                                          Visibility="{x:Bind PickerVisible}" VerticalAlignment="Center" />
-                                <Slider Grid.Column="3" Minimum="0" Maximum="200" StepFrequency="1"
-                                        Value="{x:Bind GainPercent, Mode=TwoWay}" VerticalAlignment="Center"
-                                        ManipulationCompleted="GainSlider_ManipulationCompleted" />
-                                <Button Grid.Column="4" Content="✕" Click="RemoveSource_Click" Tag="{x:Bind}" VerticalAlignment="Center" />
-                            </Grid>
+                            <Border Margin="0,4" Padding="12,10" CornerRadius="8"
+                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                <Grid RowSpacing="8" ColumnSpacing="10">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <ToggleSwitch Grid.Row="0" Grid.Column="0" IsOn="{x:Bind Enabled, Mode=TwoWay}"
+                                                  MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
+                                    <ComboBox Grid.Row="0" Grid.Column="1" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                              SelectedIndex="{x:Bind KindIndex, Mode=TwoWay}">
+                                        <ComboBoxItem Content="System audio" />
+                                        <ComboBoxItem Content="Application" />
+                                        <ComboBoxItem Content="Input device" />
+                                    </ComboBox>
+                                    <Button Grid.Row="0" Grid.Column="2" Content="✕" Click="RemoveSource_Click"
+                                            Tag="{x:Bind}" VerticalAlignment="Center" />
+
+                                    <ComboBox Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" HorizontalAlignment="Stretch"
+                                              ItemsSource="{x:Bind PickerItems}" DisplayMemberPath="Label"
+                                              SelectedItem="{x:Bind SelectedOption, Mode=TwoWay}"
+                                              PlaceholderText="Choose…"
+                                              Visibility="{x:Bind PickerVisible, Mode=OneWay}" />
+
+                                    <Grid Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="44" />
+                                        </Grid.ColumnDefinitions>
+                                        <SymbolIcon Symbol="Volume" VerticalAlignment="Center" />
+                                        <Slider Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
+                                                Value="{x:Bind GainPercent, Mode=TwoWay}" VerticalAlignment="Center"
+                                                ManipulationCompleted="GainSlider_ManipulationCompleted" />
+                                        <TextBlock Grid.Column="2" Text="{x:Bind GainText, Mode=OneWay}" TextAlignment="Right"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                </Grid>
+                            </Border>
                         </DataTemplate>
                     </ItemsRepeater.ItemTemplate>
                 </ItemsRepeater>
 
                 <Button x:Name="AddSourceButton" Content="+ Add source" Click="AddSourceButton_Click" HorizontalAlignment="Left" />
 
-                <Expander Header="Stream" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                <Expander x:Name="StreamExpander" Header="Stream" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                     <StackPanel Spacing="10" Margin="0,8,0,0">
                         <Grid>
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <TextBlock x:Name="HeroLatencyText" Text="0" FontSize="34" FontWeight="SemiBold" />
-                                <TextBlock Text="ms effective latency" FontSize="12" VerticalAlignment="Bottom" Margin="0,0,0,6"
+                                <TextBlock Text="ms est. end-to-end" FontSize="12" VerticalAlignment="Bottom" Margin="0,0,0,6"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             </StackPanel>
                             <StackPanel x:Name="ReceiverVolumePanel" HorizontalAlignment="Right" Spacing="2">
@@ -128,22 +173,9 @@
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             </StackPanel>
                         </Grid>
+                        <TextBlock x:Name="LatencyBreakdownText" Text="" FontSize="12" Margin="0,-6,0,0"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-                        <Grid>
-                            <TextBlock Text="Volume" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock x:Name="VolumeValueText" HorizontalAlignment="Right" Text="34" />
-                        </Grid>
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <SymbolIcon Symbol="Mute" VerticalAlignment="Center" />
-                            <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
-                                    ValueChanged="VolumeSlider_ValueChanged" ManipulationCompleted="VolumeSlider_ManipulationCompleted" />
-                            <SymbolIcon Symbol="Volume" Grid.Column="2" VerticalAlignment="Center" />
-                        </Grid>
 
                         <RadioButtons x:Name="LatencyModes" Header="Latency" MaxColumns="2" SelectedIndex="0"
                                       SelectionChanged="LatencyModes_SelectionChanged">

@@ -25,6 +25,8 @@ public sealed partial class MainPage : Page
     {
         InitializeComponent();
         _poller.PropertyChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateUI);
+        StreamExpander.Expanding += (_, _) => DispatcherQueue.TryEnqueue(() => ((App)Application.Current).RefitPopup());
+        StreamExpander.Collapsed += (_, _) => DispatcherQueue.TryEnqueue(() => ((App)Application.Current).RefitPopup());
         DeviceList.ItemsSource = _poller.Devices;
         LibVersionText.Text = "lib " + _poller.LibVersion;
         UpdateUI();
@@ -97,7 +99,8 @@ public sealed partial class MainPage : Page
         StreamingPanel.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
         if (!streaming) return;
 
-        HeroLatencyText.Text = _poller.LatencyNowMs.ToString();
+        HeroLatencyText.Text = _poller.LatencyEstimateMs.ToString();
+        LatencyBreakdownText.Text = $"{_poller.LatencyNowMs} receiver buffer + ~{_poller.LatencyOwnMs} ms from this PC";
         ReceiverVolumePanel.Visibility = _poller.VolumeReported >= 0 ? Visibility.Visible : Visibility.Collapsed;
         if (_poller.VolumeReported >= 0) ReceiverVolumeText.Text = _poller.VolumeReported.ToString();
 

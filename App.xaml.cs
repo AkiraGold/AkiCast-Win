@@ -29,6 +29,13 @@ public partial class App : Application
 
     protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
+        // UAC prompt + firewall rule (UDP inbound). Must run before the single-instance mutex.
+        if (FirewallAccess.HandleElevatedInstallAndEnsure())
+        {
+            Exit();
+            return;
+        }
+
         _mutex = new Mutex(true, @"Local\AkiCastWin.SingleInstance", out bool createdNew);
         if (!createdNew)
         {
@@ -122,6 +129,8 @@ public partial class App : Application
         _window.AppWindow.Resize(new Windows.Graphics.SizeInt32(w, h));
         _window.ApplyPopupChrome();
     }
+
+    internal void RefitPopup() => RefitToContent();
 
     private void RefitToContent()
     {

@@ -134,7 +134,12 @@ public sealed partial class Poller : ObservableObject
     public uint StatQueued { get => _statQueued; set => SetProperty(ref _statQueued, value); }
 
     private uint _latencyNowMs;
-    public uint LatencyNowMs { get => _latencyNowMs; set => SetProperty(ref _latencyNowMs, value); }
+    public uint LatencyNowMs { get => _latencyNowMs; set { if (SetProperty(ref _latencyNowMs, value)) OnPropertyChanged(nameof(LatencyEstimateMs)); } }
+
+    private uint _latencyOwnMs;
+    public uint LatencyOwnMs { get => _latencyOwnMs; set { if (SetProperty(ref _latencyOwnMs, value)) OnPropertyChanged(nameof(LatencyEstimateMs)); } }
+
+    public uint LatencyEstimateMs => LatencyNowMs + LatencyOwnMs;
 
     private int _volumeReported = -1;
     public int VolumeReported { get => _volumeReported; set => SetProperty(ref _volumeReported, value); }
@@ -164,6 +169,7 @@ public sealed partial class Poller : ObservableObject
             }
             ReconcileWorkers();
             SaveState();
+            OnPropertyChanged(nameof(Sources));
         };
         LoadState();
     }
@@ -515,17 +521,32 @@ public sealed partial class Poller : ObservableObject
         }
     }
 
+    private readonly AutoResetEvent _mixerWake = new(false);
+
+    private void OnSamples(AudioSourceEntry entry, ReadOnlySpan<float> samples)
+    {
+        entry.Enqueue(samples);
+        _mixerWake.Set();
+    }
+
     private void StartMixer()
     {
         if (_mixer is not null) return;
-        _mixer = new MixerFeeder(() => _mixerSnapshot, PushPcm);
+        Perf.BeginFineTimer();
+        System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
+        _mixer = new MixerFeeder(() => _mixerSnapshot, PushPcm, _mixerWake);
         _mixer.Start();
     }
 
     private void StopMixerAndWorkers()
     {
-        _mixer?.Stop();
-        _mixer = null;
+        if (_mixer is not null)
+        {
+            _mixer.Stop();
+            _mixer = null;
+            System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.Interactive;
+            Perf.EndFineTimer();
+        }
         StopAllWorkers();
     }
 
@@ -579,7 +600,7 @@ public sealed partial class Poller : ObservableObject
                 SourceKind.App => CreateAppWorker(entry),
                 SourceKind.Input => CreateInputWorker(entry),
                 _ => new WasapiDeviceCapture(new WasapiLoopbackCapture(),
-                    samples => entry.Enqueue(samples),
+                    samples => OnSamples(entry, samples),
                     msg => OnWorkerError(entry, msg))
             };
             worker.Start();
@@ -601,7 +622,7 @@ public sealed partial class Poller : ObservableObject
             throw new InvalidOperationException($"input device not found: {entry.TargetId}");
         }
         return new WasapiDeviceCapture(new WasapiCapture(device),
-            samples => entry.Enqueue(samples),
+            samples => OnSamples(entry, samples),
             msg => OnWorkerError(entry, msg));
     }
 
@@ -612,7 +633,7 @@ public sealed partial class Poller : ObservableObject
             throw new InvalidOperationException($"invalid app pid: {entry.TargetId}");
         }
         return new ProcessLoopbackCapture(pid,
-            samples => entry.Enqueue(samples),
+            samples => OnSamples(entry, samples),
             msg => OnWorkerError(entry, msg));
     }
 
@@ -625,13 +646,13 @@ public sealed partial class Poller : ObservableObject
         });
     }
 
-    private void PushPcm(short[] samples)
+    private void PushPcm(short[] samples, int frames)
     {
         var c = _ctx;
-        if (c == IntPtr.Zero || samples.Length < 2) return;
-        int rc = Lib.akicast_push_pcm(c, samples, (UIntPtr)(samples.Length / 2));
-        if (rc < 0) AppLog.Write($"push_pcm rc={rc} frames={samples.Length / 2}");
-        else System.Threading.Interlocked.Add(ref _pcmFramesPushed, samples.Length / 2);
+        if (c == IntPtr.Zero || frames <= 0) return;
+        int rc = Lib.akicast_push_pcm(c, samples, (UIntPtr)frames);
+        if (rc < 0) AppLog.Write($"push_pcm rc={rc} frames={frames}");
+        else System.Threading.Interlocked.Add(ref _pcmFramesPushed, frames);
     }
 
     private long _pcmFramesPushed;
@@ -658,7 +679,11 @@ public sealed partial class Poller : ObservableObject
         var c = _ctx;
         if (c == IntPtr.Zero) return;
         if (LatencyAuto) Lib.akicast_set_latency_auto(c);
-        else Lib.akicast_set_latency_ms(c, (uint)LatencyMs);
+        else
+        {
+            Lib.akicast_set_latency_ms(c, (uint)LatencyMs);
+            _ = Task.Delay(700).ContinueWith(_ => TickStats(c));
+        }
     }
 
     public void LatencyModeChanged()
@@ -701,6 +726,8 @@ public sealed partial class Poller : ObservableObject
         });
     }
 
+    private const uint OwnBaseMs = 18;
+
     private void TickStats(IntPtr c)
     {
         if (c == IntPtr.Zero || _ctx != c) return;
@@ -714,6 +741,7 @@ public sealed partial class Poller : ObservableObject
                 StatUnderruns = st.Underruns;
                 StatDropped = st.FramesDropped;
                 StatQueued = st.QueuedFrames;
+                LatencyOwnMs = OwnBaseMs + st.QueuedFrames * 1000u / 44100u;
                 AppLog.Write($"stats accepted={st.FramesAccepted} underruns={st.Underruns} dropped={st.FramesDropped} queued={st.QueuedFrames} vol={vol} lat={lat} pushed={_pcmFramesPushed}");
             }
             LatencyNowMs = lat;
@@ -724,76 +752,117 @@ public sealed partial class Poller : ObservableObject
 
 internal sealed class MixerFeeder
 {
+    private const int Rate = 44100;
+    private const int MaxFloats = 8192;
+
     private readonly Func<IReadOnlyList<AudioSourceEntry>> _sources;
-    private readonly Action<short[]> _push;
+    private readonly Action<short[], int> _push;
+    private readonly AutoResetEvent _wake;
     private Thread? _thread;
     private volatile bool _stop;
 
-    public MixerFeeder(Func<IReadOnlyList<AudioSourceEntry>> sources, Action<short[]> push)
+    public MixerFeeder(Func<IReadOnlyList<AudioSourceEntry>> sources, Action<short[], int> push, AutoResetEvent wake)
     {
         _sources = sources;
         _push = push;
+        _wake = wake;
     }
 
     public void Start()
     {
         _stop = false;
-        _thread = new Thread(Run) { IsBackground = true, Name = "AkiCastMixer" };
+        _thread = new Thread(Run) { IsBackground = true, Name = "AkiCastMixer", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
     }
 
     public void Stop()
     {
         _stop = true;
+        _wake.Set();
         _thread?.Join(2000);
         _thread = null;
     }
 
+    /* One source: wake-driven pass-through. Several: clocked mix. */
     private void Run()
     {
-        var mix = new float[512];
-        var tmp = new float[512];
-        var output = new short[512];
-        long blockTicks = Stopwatch.Frequency * 256 / 44100;
-        long nextDue = Stopwatch.GetTimestamp();
+        using var boost = Perf.BoostAudioThread();
+        var mix = new float[MaxFloats];
+        var tmp = new float[MaxFloats];
+        var output = new short[MaxFloats];
+        long freq = Stopwatch.Frequency;
+        bool clocked = false;
+        long clockStart = 0;
+        long emitted = 0;
+
         while (!_stop)
         {
-            Array.Clear(mix);
-            bool any = false;
-            foreach (var entry in _sources())
+            var list = _sources();
+            int active = 0;
+            foreach (var e in list) if (e.Enabled) active++;
+
+            int outFloats = 0;
+            if (active <= 1)
             {
-                if (!entry.Enabled) continue;
-                int n = entry.DequeueInto(tmp, tmp.Length);
-                if (n == 0) continue;
-                any = true;
-                float gain = (float)(entry.GainPercent / 100.0);
-                for (int i = 0; i < n; i++)
+                clocked = false;
+                _wake.WaitOne(10);
+                foreach (var e in list)
                 {
-                    mix[i] += tmp[i] * gain;
+                    if (!e.Enabled) continue;
+                    int n = e.DequeueInto(tmp.AsSpan(0, MaxFloats));
+                    if (n == 0) continue;
+                    Accumulate(mix, tmp, n, (float)(e.GainPercent / 100.0));
+                    outFloats = Math.Max(outFloats, n);
                 }
             }
-            if (!any)
+            else
             {
-                nextDue = Stopwatch.GetTimestamp();
-                Thread.Sleep(5);
-                continue;
+                long now = Stopwatch.GetTimestamp();
+                if (!clocked)
+                {
+                    clocked = true;
+                    clockStart = now;
+                    emitted = 0;
+                }
+                long due = (now - clockStart) * Rate / freq - emitted;
+                if (due > Rate / 4)
+                {
+                    clockStart = now;
+                    emitted = 0;
+                    due = 0;
+                }
+                if (due < 220)
+                {
+                    _wake.WaitOne(2);
+                    continue;
+                }
+                int want = (int)Math.Min(due, MaxFloats / 2) * 2;
+                bool any = false;
+                foreach (var e in list)
+                {
+                    if (!e.Enabled) continue;
+                    int n = e.PullClocked(tmp.AsSpan(0, want));
+                    if (n == 0) continue;
+                    any = true;
+                    Accumulate(mix, tmp, n, (float)(e.GainPercent / 100.0));
+                }
+                emitted += want / 2;
+                if (any) outFloats = want;
             }
-            for (int i = 0; i < mix.Length; i++)
+
+            if (outFloats < 2) continue;
+            for (int i = 0; i < outFloats; i++)
             {
-                double v = Math.Clamp(mix[i], -1.0, 1.0);
-                output[i] = (short)(v * 32767);
+                float v = mix[i];
+                output[i] = (short)(v >= 1f ? 32767 : v <= -1f ? -32767 : v * 32767f);
+                mix[i] = 0f;
             }
-            _push(output);
-            nextDue += blockTicks;
-            long remaining = nextDue - Stopwatch.GetTimestamp();
-            if (remaining > Stopwatch.Frequency / 10)
-            {
-                nextDue = Stopwatch.GetTimestamp() + blockTicks;
-            }
-            else if (remaining > 0)
-            {
-                Thread.Sleep((int)Math.Min(remaining * 1000 / Stopwatch.Frequency, 50));
-            }
+            _push(output, outFloats / 2);
         }
+    }
+
+    private static void Accumulate(float[] mix, float[] src, int n, float gain)
+    {
+        for (int i = 0; i < n; i++) mix[i] += src[i] * gain;
     }
 }

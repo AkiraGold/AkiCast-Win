@@ -53,8 +53,14 @@ public sealed partial class AudioSourceEntry : ObservableObject
     public double GainPercent
     {
         get => _gainPercent;
-        set => SetProperty(ref _gainPercent, value);
+        set
+        {
+            if (SetProperty(ref _gainPercent, Math.Clamp(value, 0, 100)))
+                OnPropertyChanged(nameof(GainText));
+        }
     }
+
+    public string GainText => $"{(int)Math.Round(_gainPercent)}%";
 
     private bool _enabled = true;
     public bool Enabled
@@ -79,41 +85,33 @@ public sealed partial class AudioSourceEntry : ObservableObject
 
     public ObservableCollection<SourceOption> PickerItems { get; } = new();
 
-    internal readonly Queue<float> PcmQueue = new();
-    private const int MaxQueuedFloats = 44100 * 2;
+    private readonly FloatRing _ring = new(44100 * 2 / 5, 2); /* ~200 ms stereo @ 44.1 kHz */
+    private const int PrimeFloats = 44100 * 2 / 50; /* 20 ms priming for multi-source mixes */
+    private bool _primed;
 
     internal string Fingerprint => $"{Kind}|{TargetId}";
 
-    internal void Enqueue(float[] samples)
-    {
-        lock (PcmQueue)
-        {
-            foreach (var s in samples) PcmQueue.Enqueue(s);
-            int excess = PcmQueue.Count - MaxQueuedFloats;
-            if (excess > 0)
-            {
-                excess += excess & 1;
-                for (int i = 0; i < excess; i++) PcmQueue.Dequeue();
-            }
-        }
-    }
+    internal void Enqueue(ReadOnlySpan<float> samples) => _ring.Write(samples);
 
-    internal int DequeueInto(float[] dst, int count)
+    internal int DequeueInto(Span<float> dst) => _ring.Read(dst);
+
+    /* Multi-source: wait for a short prime, then pull a fixed span; dry sources re-buffer. */
+    internal int PullClocked(Span<float> dst)
     {
-        lock (PcmQueue)
+        if (!_primed)
         {
-            int n = 0;
-            while (n < count && PcmQueue.Count > 0)
-            {
-                dst[n++] = PcmQueue.Dequeue();
-            }
-            return n;
+            if (_ring.Count < PrimeFloats) return 0;
+            _primed = true;
         }
+        int n = _ring.Read(dst);
+        if (n < dst.Length) _primed = false;
+        return n;
     }
 
     internal void ClearQueue()
     {
-        lock (PcmQueue) PcmQueue.Clear();
+        _ring.Clear();
+        _primed = false;
     }
 }
 

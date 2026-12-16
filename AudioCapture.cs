@@ -23,27 +23,24 @@ internal static class PcmConvert
         return fmt is WaveFormatExtensible ext && ext.SubFormat == IeeeFloatSubFormat;
     }
 
-    public static float[] ToFloats(ReadOnlySpan<byte> data, WaveFormat fmt)
+    public static ReadOnlySpan<float> ToFloats(ReadOnlySpan<byte> data, WaveFormat fmt, ref float[] scratch)
     {
-        if (IsFloatFormat(fmt))
-        {
-            return MemoryMarshal.Cast<byte, float>(data).ToArray();
-        }
+        if (IsFloatFormat(fmt)) return MemoryMarshal.Cast<byte, float>(data);
         int bits = fmt.Channels > 0 ? fmt.BlockAlign * 8 / fmt.Channels : 0;
         if (bits == 32)
         {
             int n = data.Length / 4;
-            var floats = new float[n];
+            if (scratch.Length < n) scratch = new float[n + 4096];
             var ints = MemoryMarshal.Cast<byte, int>(data.Slice(0, n * 4));
-            for (int i = 0; i < n; i++) floats[i] = ints[i] / 2147483648f;
-            return floats;
+            for (int i = 0; i < n; i++) scratch[i] = ints[i] / 2147483648f;
+            return scratch.AsSpan(0, n);
         }
         {
             int n = data.Length / 2;
-            var floats = new float[n];
+            if (scratch.Length < n) scratch = new float[n + 4096];
             var shorts = MemoryMarshal.Cast<byte, short>(data.Slice(0, n * 2));
-            for (int i = 0; i < n; i++) floats[i] = shorts[i] / 32768f;
-            return floats;
+            for (int i = 0; i < n; i++) scratch[i] = shorts[i] / 32768f;
+            return scratch.AsSpan(0, n);
         }
     }
 
@@ -54,70 +51,85 @@ internal static class PcmConvert
         return bits == 16 || bits == 32;
     }
 
-    public static float[] ToStereo(float[] interleaved, int channels)
+    public static ReadOnlySpan<float> ToStereo(ReadOnlySpan<float> src, int channels, ref float[] scratch)
     {
-        if (channels == 2) return interleaved;
-        if (channels <= 0) return Array.Empty<float>();
-        int frames = interleaved.Length / channels;
-        var stereo = new float[frames * 2];
+        if (channels == 2) return src;
+        if (channels <= 0) return ReadOnlySpan<float>.Empty;
+        int frames = src.Length / channels;
+        if (scratch.Length < frames * 2) scratch = new float[frames * 2 + 4096];
         if (channels == 1)
         {
             for (int i = 0; i < frames; i++)
             {
-                stereo[2 * i] = interleaved[i];
-                stereo[2 * i + 1] = interleaved[i];
+                scratch[2 * i] = src[i];
+                scratch[2 * i + 1] = src[i];
             }
         }
         else
         {
             for (int i = 0; i < frames; i++)
             {
-                stereo[2 * i] = interleaved[i * channels];
-                stereo[2 * i + 1] = interleaved[i * channels + 1];
+                scratch[2 * i] = src[i * channels];
+                scratch[2 * i + 1] = src[i * channels + 1];
             }
         }
-        return stereo;
+        return scratch.AsSpan(0, frames * 2);
     }
 }
 
 internal sealed class ResamplePump
 {
-    private readonly QueueSampleProvider _queue;
-    private readonly WdlResamplingSampleProvider _resampler;
+    private readonly RingSampleProvider? _queue;
+    private readonly WdlResamplingSampleProvider? _resampler;
     private readonly int _channels;
-    private readonly Action<float[]> _onFloats;
+    private readonly SamplesSink _sink;
+    private readonly float[] _buf = new float[8192];
+    private float[] _stereo = new float[8192];
 
-    public ResamplePump(WaveFormat sourceFormat, Action<float[]> onFloats)
+    public ResamplePump(WaveFormat sourceFormat, SamplesSink sink)
     {
-        _queue = new QueueSampleProvider(sourceFormat);
-        _resampler = new WdlResamplingSampleProvider(_queue, 44100);
         _channels = sourceFormat.Channels;
-        _onFloats = onFloats;
+        _sink = sink;
+        if (sourceFormat.SampleRate != 44100)
+        {
+            _queue = new RingSampleProvider(sourceFormat);
+            _resampler = new WdlResamplingSampleProvider(_queue, 44100);
+        }
     }
 
-    public void Push(float[] sourceSamples)
+    public void Push(ReadOnlySpan<float> source)
     {
-        _queue.Enqueue(sourceSamples);
-        var buf = new float[8192];
-        int read;
-        while ((read = _resampler.Read(buf, 0, buf.Length)) > 0)
+        if (_resampler is null || _queue is null)
         {
-            var slice = buf.AsSpan(0, read).ToArray();
-            _onFloats(PcmConvert.ToStereo(slice, _channels));
-            if (read < buf.Length) break;
+            Emit(source);
+            return;
         }
+        _queue.Enqueue(source);
+        int read;
+        while ((read = _resampler.Read(_buf, 0, _buf.Length)) > 0)
+        {
+            Emit(_buf.AsSpan(0, read));
+            if (read < _buf.Length) break;
+        }
+    }
+
+    private void Emit(ReadOnlySpan<float> interleaved)
+    {
+        var stereo = PcmConvert.ToStereo(interleaved, _channels, ref _stereo);
+        if (stereo.Length > 0) _sink(stereo);
     }
 }
 
 internal sealed class WasapiDeviceCapture : ISourceWorker
 {
     private readonly IWaveIn _capture;
-    private readonly Action<float[]> _onFloats;
+    private readonly SamplesSink _onFloats;
     private readonly Action<string> _onError;
     private ResamplePump? _pump;
+    private float[] _scratch = new float[8192];
     private bool _stopped;
 
-    public WasapiDeviceCapture(IWaveIn capture, Action<float[]> onFloats, Action<string> onError)
+    public WasapiDeviceCapture(IWaveIn capture, SamplesSink onFloats, Action<string> onError)
     {
         _capture = capture;
         _onFloats = onFloats;
@@ -151,7 +163,7 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (_pump is null) return;
-        _pump.Push(PcmConvert.ToFloats(e.Buffer.AsSpan(0, e.BytesRecorded), _capture.WaveFormat));
+        _pump.Push(PcmConvert.ToFloats(e.Buffer.AsSpan(0, e.BytesRecorded), _capture.WaveFormat, ref _scratch));
     }
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
@@ -163,13 +175,13 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
 internal sealed class ProcessLoopbackCapture : ISourceWorker
 {
     private readonly uint _pid;
-    private readonly Action<float[]> _onFloats;
+    private readonly SamplesSink _onFloats;
     private readonly Action<string> _onError;
     private Thread? _thread;
     private volatile bool _stop;
     private AudioClient? _client;
 
-    public ProcessLoopbackCapture(uint pid, Action<float[]> onFloats, Action<string> onError)
+    public ProcessLoopbackCapture(uint pid, SamplesSink onFloats, Action<string> onError)
     {
         _pid = pid;
         _onFloats = onFloats;
@@ -179,7 +191,7 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
     public void Start()
     {
         _stop = false;
-        _thread = new Thread(Run) { IsBackground = true, Name = "AkiCastAppCapture" };
+        _thread = new Thread(Run) { IsBackground = true, Name = "AkiCastAppCapture", Priority = ThreadPriority.AboveNormal };
         _thread.SetApartmentState(ApartmentState.MTA);
         _thread.Start();
     }
@@ -194,6 +206,7 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
     private void Run()
     {
         IntPtr blobPtr = IntPtr.Zero;
+        using var boost = Perf.BoostAudioThread();
         try
         {
             var handler = new ActivationHandler();
@@ -229,9 +242,11 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
             if (!PcmConvert.IsSupported(mixFmt))
                 throw new NotSupportedException($"Unsupported mix format {mixFmt}");
 
-            _client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.Loopback, 50000, 0, mixFmt, Guid.Empty);
+            _client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.Loopback, 1000000, 0, mixFmt, Guid.Empty);
             var pump = new ResamplePump(mixFmt, _onFloats);
             var captureClient = _client.AudioCaptureClient;
+            var raw = new byte[mixFmt.AverageBytesPerSecond / 20];
+            float[] scratch = new float[raw.Length / 2];
             _client.Start();
 
             while (!_stop)
@@ -245,11 +260,11 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
                     var dataPtr = captureClient.GetBuffer(out int frames, out var flags);
                     if (frames > 0 && (flags & AudioClientBufferFlags.Silent) == 0)
                     {
-                        int channels = mixFmt.Channels;
                         int bytesPerFrame = mixFmt.BlockAlign;
-                        var raw = new byte[frames * bytesPerFrame];
-                        Marshal.Copy(dataPtr, raw, 0, raw.Length);
-                        pump.Push(PcmConvert.ToFloats(raw, mixFmt));
+                        int bytes = frames * bytesPerFrame;
+                        if (raw.Length < bytes) raw = new byte[bytes];
+                        Marshal.Copy(dataPtr, raw, 0, bytes);
+                        pump.Push(PcmConvert.ToFloats(raw.AsSpan(0, bytes), mixFmt, ref scratch));
                     }
                     captureClient.ReleaseBuffer(frames);
                     packetFrames = captureClient.GetNextPacketSize();
@@ -317,36 +332,19 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
     }
 }
 
-internal sealed class QueueSampleProvider : ISampleProvider
+internal sealed class RingSampleProvider : ISampleProvider
 {
-    private readonly Queue<float> _queue = new();
-    private readonly object _lock = new();
+    private readonly FloatRing _ring;
 
     public WaveFormat WaveFormat { get; }
 
-    public QueueSampleProvider(WaveFormat waveFormat)
+    public RingSampleProvider(WaveFormat waveFormat)
     {
         WaveFormat = waveFormat;
+        _ring = new FloatRing(waveFormat.SampleRate * waveFormat.Channels, waveFormat.Channels);
     }
 
-    public void Enqueue(float[] samples)
-    {
-        lock (_lock)
-        {
-            foreach (var s in samples) _queue.Enqueue(s);
-        }
-    }
+    public void Enqueue(ReadOnlySpan<float> samples) => _ring.Write(samples);
 
-    public int Read(float[] buffer, int offset, int count)
-    {
-        int n = 0;
-        lock (_lock)
-        {
-            while (n < count && _queue.Count > 0)
-            {
-                buffer[offset + n++] = _queue.Dequeue();
-            }
-        }
-        return n;
-    }
+    public int Read(float[] buffer, int offset, int count) => _ring.Read(buffer.AsSpan(offset, count));
 }
