@@ -2,7 +2,6 @@ using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
-using NAudio.Wave.SampleProviders;
 using NAudio.Wasapi.CoreAudioApi.Interfaces;
 
 namespace AkiCastWin;
@@ -77,46 +76,51 @@ internal static class PcmConvert
     }
 }
 
-internal sealed class ResamplePump
+internal sealed class RateAwareCapturePump : IDisposable
 {
-    private readonly RingSampleProvider? _queue;
-    private readonly WdlResamplingSampleProvider? _resampler;
+    private IntPtr _resampler;
     private readonly int _channels;
     private readonly SamplesSink _sink;
-    private readonly float[] _buf = new float[8192];
     private float[] _stereo = new float[8192];
+    private float[] _input = new float[8192];
+    private float[] _output = new float[8192];
 
-    public ResamplePump(WaveFormat sourceFormat, SamplesSink sink)
+    public RateAwareCapturePump(WaveFormat sourceFormat, SamplesSink sink)
     {
         _channels = sourceFormat.Channels;
         _sink = sink;
-        if (sourceFormat.SampleRate != 44100)
-        {
-            _queue = new RingSampleProvider(sourceFormat);
-            _resampler = new WdlResamplingSampleProvider(_queue, 44100);
-        }
+        _resampler = Lib.akicast_resampler_create((uint)sourceFormat.SampleRate);
+        if (_resampler == IntPtr.Zero)
+            throw new NotSupportedException($"Unable to create library resampler for {sourceFormat.SampleRate} Hz");
     }
 
     public void Push(ReadOnlySpan<float> source)
     {
-        if (_resampler is null || _queue is null)
-        {
-            Emit(source);
-            return;
-        }
-        _queue.Enqueue(source);
-        int read;
-        while ((read = _resampler.Read(_buf, 0, _buf.Length)) > 0)
-        {
-            Emit(_buf.AsSpan(0, read));
-            if (read < _buf.Length) break;
-        }
+        var stereo = PcmConvert.ToStereo(source, _channels, ref _stereo);
+        if (stereo.Length == 0) return;
+        if (_input.Length < stereo.Length) Array.Resize(ref _input, stereo.Length);
+        stereo.CopyTo(_input);
+
+        int rc = Lib.akicast_resampler_process_f32(_resampler, _input,
+            (UIntPtr)(stereo.Length / 2), out var output, out var outputFrames);
+        if (rc < 0)
+            throw new InvalidOperationException($"Library resampler failed: {rc}");
+
+        ulong frames = outputFrames.ToUInt64();
+        if (frames == 0) return;
+        if (frames > int.MaxValue / 2)
+            throw new InvalidOperationException("Library resampler output is too large");
+        int samples = checked((int)frames * 2);
+        if (_output.Length < samples) Array.Resize(ref _output, samples);
+        Marshal.Copy(output, _output, 0, samples);
+        _sink(_output.AsSpan(0, samples));
     }
 
-    private void Emit(ReadOnlySpan<float> interleaved)
+    public void Dispose()
     {
-        var stereo = PcmConvert.ToStereo(interleaved, _channels, ref _stereo);
-        if (stereo.Length > 0) _sink(stereo);
+        if (_resampler == IntPtr.Zero) return;
+        Lib.akicast_resampler_destroy(_resampler);
+        _resampler = IntPtr.Zero;
     }
 }
 
@@ -135,10 +139,10 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
     private readonly IWaveIn _capture;
     private readonly SamplesSink _onFloats;
     private readonly Action<string> _onError;
-    private ResamplePump? _pump;
+    private RateAwareCapturePump? _pump;
     private float[] _scratch = new float[8192];
     private bool _stopped;
-    private IDisposable? _boost;
+    private IDisposable? _boost; // MMCSS on NAudio's capture thread; set on first callback
 
     public WasapiDeviceCapture(IWaveIn capture, SamplesSink onFloats, Action<string> onError)
     {
@@ -155,10 +159,22 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
             _capture.Dispose();
             throw new NotSupportedException($"Unsupported capture format {fmt}");
         }
-        _pump = new ResamplePump(fmt, _onFloats);
-        _capture.DataAvailable += OnDataAvailable;
-        _capture.RecordingStopped += OnRecordingStopped;
-        _capture.StartRecording();
+        try
+        {
+            _pump = new RateAwareCapturePump(fmt, _onFloats);
+            _capture.DataAvailable += OnDataAvailable;
+            _capture.RecordingStopped += OnRecordingStopped;
+            _capture.StartRecording();
+        }
+        catch
+        {
+            _capture.DataAvailable -= OnDataAvailable;
+            _capture.RecordingStopped -= OnRecordingStopped;
+            _pump?.Dispose();
+            _pump = null;
+            _capture.Dispose();
+            throw;
+        }
     }
 
     public void Stop()
@@ -169,17 +185,28 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
         _capture.RecordingStopped -= OnRecordingStopped;
         try { _capture.StopRecording(); } catch { }
         _capture.Dispose();
+        _pump?.Dispose();
+        _pump = null;
     }
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (_pump is null) return;
+        // Runs on NAudio's capture thread: boost it once, the first time it delivers data.
         _boost ??= Perf.BoostAudioThread();
-        _pump.Push(PcmConvert.ToFloats(e.Buffer.AsSpan(0, e.BytesRecorded), _capture.WaveFormat, ref _scratch));
+        try
+        {
+            _pump.Push(PcmConvert.ToFloats(e.Buffer.AsSpan(0, e.BytesRecorded), _capture.WaveFormat, ref _scratch));
+        }
+        catch (Exception ex)
+        {
+            _onError(ex.Message);
+        }
     }
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
+        // Revert on the capture thread that holds the MMCSS registration.
         _boost?.Dispose();
         _boost = null;
         if (e.Exception is not null) _onError(e.Exception.Message);
@@ -257,7 +284,7 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
                 throw new NotSupportedException($"Unsupported mix format {mixFmt}");
 
             _client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.Loopback, 1000000, 0, mixFmt, Guid.Empty);
-            var pump = new ResamplePump(mixFmt, _onFloats);
+            using var pump = new RateAwareCapturePump(mixFmt, _onFloats);
             var captureClient = _client.AudioCaptureClient;
             var raw = new byte[mixFmt.AverageBytesPerSecond / 20];
             float[] scratch = new float[raw.Length / 2];
@@ -344,21 +371,4 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
             Done.Set();
         }
     }
-}
-
-internal sealed class RingSampleProvider : ISampleProvider
-{
-    private readonly FloatRing _ring;
-
-    public WaveFormat WaveFormat { get; }
-
-    public RingSampleProvider(WaveFormat waveFormat)
-    {
-        WaveFormat = waveFormat;
-        _ring = new FloatRing(waveFormat.SampleRate * waveFormat.Channels, waveFormat.Channels);
-    }
-
-    public void Enqueue(ReadOnlySpan<float> samples) => _ring.Write(samples);
-
-    public int Read(float[] buffer, int offset, int count) => _ring.Read(buffer.AsSpan(offset, count));
 }

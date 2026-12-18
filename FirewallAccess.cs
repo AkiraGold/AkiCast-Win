@@ -2,12 +2,20 @@ using System.Diagnostics;
 
 namespace AkiCastWin;
 
-/* Inbound UDP allow rule via elevated --ensure-firewall (WASAPI bind alone skips the OS prompt). */
+/// <summary>
+/// Ensures an inbound Windows Firewall allow rule for this exe.
+/// Binding UDP alone does not show the system "Allow access?" dialog, so we
+/// prompt via UAC and add the rule with elevation.
+/// </summary>
 internal static class FirewallAccess
 {
     private const string RuleName = "AkiCast";
     private const string EnsureArg = "--ensure-firewall";
 
+    /// <summary>
+    /// If launched with --ensure-firewall (elevated), add the rule and return true
+    /// so the caller exits. Otherwise ensure a rule exists (may show UAC).
+    /// </summary>
     public static bool HandleElevatedInstallAndEnsure()
     {
         var args = Environment.GetCommandLineArgs();
@@ -15,7 +23,7 @@ internal static class FirewallAccess
         {
             var ok = AddRuleForCurrentExe();
             AppLog.Write($"firewall ensure-elevated ok={ok}");
-            return true;
+            return true; // caller should exit
         }
 
         try
@@ -56,12 +64,14 @@ internal static class FirewallAccess
         }
         catch (Exception ex)
         {
+            // User cancelled UAC
             AppLog.Write($"firewall: elevation cancelled/failed: {ex.Message}");
         }
     }
 
     private static bool HasAllowRule(string exePath)
     {
+        // Listing rules does not require admin.
         var psi = new ProcessStartInfo
         {
             FileName = "powershell",
@@ -98,6 +108,7 @@ internal static class FirewallAccess
         var exe = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exe)) return false;
 
+        // Drop prior rules with our name so reconnects stay clean.
         RunHidden("netsh", $"advfirewall firewall delete rule name=\"{RuleName}\"");
 
         var psi = new ProcessStartInfo

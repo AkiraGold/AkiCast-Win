@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace AkiCastWin;
 
+/// <summary>Real-time scheduling helpers for the capture/mix threads.</summary>
 internal static class Perf
 {
     [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -18,6 +19,7 @@ internal static class Perf
 
     private static int _timerRefs;
 
+    /// <summary>1 ms timer while streaming (default is ~15.6 ms, which wrecks short sleeps).</summary>
     public static void BeginFineTimer()
     {
         if (Interlocked.Increment(ref _timerRefs) == 1) timeBeginPeriod(1);
@@ -28,6 +30,7 @@ internal static class Perf
         if (Interlocked.Decrement(ref _timerRefs) == 0) timeEndPeriod(1);
     }
 
+    /// <summary>Puts the calling thread in the MMCSS "Pro Audio" class until disposed.</summary>
     public static IDisposable BoostAudioThread()
     {
         uint index = 0;
@@ -55,7 +58,7 @@ internal static class Perf
 
 internal delegate void SamplesSink(ReadOnlySpan<float> samples);
 
-/* Fixed-size float FIFO; overflow drops oldest samples. */
+/// <summary>Fixed-size float FIFO. Writers drop the oldest samples on overflow; frame-aligned.</summary>
 internal sealed class FloatRing
 {
     private readonly float[] _buf;

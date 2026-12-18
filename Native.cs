@@ -65,6 +65,16 @@ internal static class Lib
     internal static extern int akicast_push_pcm(IntPtr ctx, short[] samples, UIntPtr frames);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr akicast_resampler_create(uint inputSampleRate);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void akicast_resampler_destroy(IntPtr resampler);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int akicast_resampler_process_f32(IntPtr resampler,
+        [In] float[] interleaved, UIntPtr frames, out IntPtr output, out UIntPtr outputFrames);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int akicast_get_stats(IntPtr ctx, out Stats stats);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
