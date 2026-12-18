@@ -27,6 +27,11 @@ public partial class App : Application
         InitializeComponent();
     }
 
+    internal static string Version { get; } =
+        System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(App).Assembly)
+            ?.InformationalVersion ?? "unknown";
+
     protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
         // UAC prompt + firewall rule (UDP inbound). Must run before the single-instance mutex.

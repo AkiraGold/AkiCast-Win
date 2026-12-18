@@ -106,6 +106,10 @@ public sealed partial class Poller : ObservableObject
     private string _errorMessage = "";
     public string ErrorMessage { get => _errorMessage; set => SetProperty(ref _errorMessage, value); }
 
+    /* Non-fatal message: unlike PhaseKind.Error it says nothing about the current session. */
+    private string _notice = "";
+    public string Notice { get => _notice; private set => SetProperty(ref _notice, value); }
+
     public ObservableCollection<AudioSourceEntry> Sources { get; } = new();
 
     public ObservableCollection<SourceOption> AvailableApps { get; } = new();
@@ -196,6 +200,87 @@ public sealed partial class Poller : ObservableObject
         public List<DeviceInfo> Devices { get; set; } = new();
         public string? SelectedId { get; set; }
         public List<PersistedSource> Sources { get; set; } = new();
+        public string? BridgeHost { get; set; }
+        public ushort BridgePort { get; set; } = BridgeInfo.DefaultPort;
+        public string? BridgeToken { get; set; }
+        public string? BridgeName { get; set; }
+        public bool BridgeMode { get; set; }
+    }
+
+    private readonly BridgeClient _bridge = new();
+    private CancellationTokenSource? _bridgePollCts;
+    private CancellationTokenSource? _bridgeDiscoverCts;
+
+    private bool _bridgeMode;
+    public bool BridgeMode
+    {
+        get => _bridgeMode;
+        private set
+        {
+            if (SetProperty(ref _bridgeMode, value))
+            {
+                OnPropertyChanged(nameof(BridgeBannerText));
+                OnPropertyChanged(nameof(BridgeAvailable));
+            }
+        }
+    }
+
+    private BridgeInfo? _foundBridge;
+    public BridgeInfo? FoundBridge
+    {
+        get => _foundBridge;
+        private set
+        {
+            if (SetProperty(ref _foundBridge, value))
+                OnPropertyChanged(nameof(BridgeAvailable));
+        }
+    }
+
+    /* Last Bridge seen, kept while it is down so it can be probed and remembered; FoundBridge is only set while it answers. */
+    private BridgeInfo? _knownBridge;
+
+    public bool BridgeAvailable => FoundBridge is not null || BridgeMode;
+
+    private bool _bridgeBusy;
+    public bool BridgeBusy { get => _bridgeBusy; private set => SetProperty(ref _bridgeBusy, value); }
+
+    private string _bridgeName = "";
+    public string BridgeName
+    {
+        get => _bridgeName;
+        private set
+        {
+            if (SetProperty(ref _bridgeName, value))
+                OnPropertyChanged(nameof(BridgeBannerText));
+        }
+    }
+
+    private string _bridgeVersion = "";
+    public string BridgeVersion
+    {
+        get => _bridgeVersion;
+        private set
+        {
+            if (SetProperty(ref _bridgeVersion, value))
+                OnPropertyChanged(nameof(BridgeBannerText));
+        }
+    }
+
+    private string _bridgeLibVersion = "";
+    public string BridgeLibVersion { get => _bridgeLibVersion; private set => SetProperty(ref _bridgeLibVersion, value); }
+
+    public string BridgeBannerText =>
+        (string.IsNullOrEmpty(BridgeName) ? "Controlling Bridge" : $"Controlling Bridge · {BridgeName}")
+        + (string.IsNullOrEmpty(BridgeVersion) ? "" : $" · v{BridgeVersion}");
+
+    public ObservableCollection<BridgeSourceInfo> BridgeSources { get; } = new();
+    public ObservableCollection<BridgeSourceEntry> BridgeSourceEntries { get; } = new();
+
+    private string? _bridgeSelectedSource;
+    public string? BridgeSelectedSource
+    {
+        get => _bridgeSelectedSource;
+        set => SetProperty(ref _bridgeSelectedSource, value);
     }
 
     private void LoadState()
@@ -239,6 +324,24 @@ public sealed partial class Poller : ObservableObject
                     ManualPort = dev.Port.ToString();
                 }
             }
+            if (!string.IsNullOrEmpty(state.BridgeHost))
+            {
+                _knownBridge = new BridgeInfo
+                {
+                    Host = state.BridgeHost!,
+                    Port = state.BridgePort == 0 ? BridgeInfo.DefaultPort : state.BridgePort,
+                    Name = string.IsNullOrEmpty(state.BridgeName) ? BridgeInfo.DefaultName : state.BridgeName,
+                    Paired = !string.IsNullOrEmpty(state.BridgeToken)
+                };
+                BridgeName = _knownBridge.Name;
+                _bridge.BaseUrl = _knownBridge.Endpoint;
+                _bridge.Token = state.BridgeToken;
+                if (state.BridgeMode && !string.IsNullOrEmpty(state.BridgeToken))
+                {
+                    BridgeMode = true;
+                    StartBridgePolling();
+                }
+            }
         }
         catch
         {
@@ -260,7 +363,12 @@ public sealed partial class Poller : ObservableObject
                     TargetId = e.TargetId,
                     GainPercent = e.GainPercent,
                     Enabled = e.Enabled
-                }).ToList()
+                }).ToList(),
+                BridgeHost = _knownBridge?.Host,
+                BridgePort = _knownBridge?.Port ?? BridgeInfo.DefaultPort,
+                BridgeToken = _bridge.Token,
+                BridgeName = BridgeName,
+                BridgeMode = BridgeMode
             };
             Directory.CreateDirectory(Path.GetDirectoryName(StatePath)!);
             File.WriteAllText(StatePath, JsonSerializer.Serialize(state));
@@ -275,13 +383,40 @@ public sealed partial class Poller : ObservableObject
     {
         if (Discovering) return;
         Discovering = true;
-        var results = new List<DeviceInfo>();
-        var gc = GCHandle.Alloc(results);
+        if (BridgeMode)
+        {
+            try
+            {
+                await _bridge.DiscoverReceiversAsync();
+                var results = await _bridge.GetReceiversAsync();
+                Post(() =>
+                {
+                    Devices.Clear();
+                    foreach (var device in results) Devices.Add(device);
+                    if (SelectedId is not null && !results.Any(d => d.Id == SelectedId))
+                        SelectedId = null;
+                    SaveState();
+                    Discovering = false;
+                });
+            }
+            catch (Exception ex)
+            {
+                Post(() =>
+                {
+                    ErrorMessage = ex.Message;
+                    Discovering = false;
+                });
+            }
+            return;
+        }
+
+        var resultsLocal = new List<DeviceInfo>();
+        var gc = GCHandle.Alloc(resultsLocal);
         Lib.DiscoverFn fn = (device, _) =>
         {
             if (device == IntPtr.Zero) return;
             var nd = Marshal.PtrToStructure<Lib.NativeDevice>(device);
-            results.Add(new DeviceInfo
+            resultsLocal.Add(new DeviceInfo
             {
                 Id = Lib.Utf8(nd.Id),
                 Name = Lib.Utf8(nd.Name),
@@ -308,14 +443,290 @@ public sealed partial class Poller : ObservableObject
         Post(() =>
         {
             Devices.Clear();
-            foreach (var device in results) Devices.Add(device);
-            if (SelectedId is not null && !results.Any(d => d.Id == SelectedId))
+            foreach (var device in resultsLocal) Devices.Add(device);
+            if (SelectedId is not null && !resultsLocal.Any(d => d.Id == SelectedId))
             {
                 SelectedId = null;
             }
             SaveState();
             Discovering = false;
         });
+    }
+
+    public void StartBridgeWatcher()
+    {
+        _bridgeDiscoverCts?.Cancel();
+        _bridgeDiscoverCts = new CancellationTokenSource();
+        var ct = _bridgeDiscoverCts.Token;
+        _ = Task.Run(async () =>
+        {
+            int misses = 0;
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    var info = await BridgeClient.DiscoverAsync(TimeSpan.FromSeconds(2), ct, _knownBridge);
+                    if (info is null)
+                    {
+                        // Two misses in a row: stop offering it. One lost probe should not flicker the button.
+                        if (++misses >= 2) Post(() => { if (!BridgeMode) FoundBridge = null; });
+                    }
+                    else
+                    {
+                        misses = 0;
+                        Post(() =>
+                        {
+                            _knownBridge = info;
+                            FoundBridge = info;
+                            if (string.IsNullOrEmpty(BridgeName) || BridgeName == BridgeInfo.DefaultName)
+                                BridgeName = string.IsNullOrEmpty(info.Name) ? BridgeInfo.DefaultName : info.Name;
+                            OnPropertyChanged(nameof(BridgeAvailable));
+                        });
+                    }
+                }
+                catch { }
+                try { await Task.Delay(5000, ct); }
+                catch { break; }
+            }
+        }, ct);
+    }
+
+    /// <summary>Everything that can fail happens before the local session is touched, so a dead or refusing
+    /// Bridge leaves the current stream and its controls alone.</summary>
+    public async Task EnterBridgeModeAsync()
+    {
+        var target = FoundBridge;
+        if (target is null || BridgeBusy || BridgeMode) return;
+        BridgeBusy = true;
+        Notice = "";
+        try
+        {
+            if (await BridgeClient.ProbeHttpAsync(target.Host, target.Port) is null)
+            {
+                AppLog.Write($"bridge unreachable {target.Endpoint}");
+                FoundBridge = null;
+                Notice = $"{BridgeLabel(target)} isn't responding. Check that AkiCast Bridge is running on it.";
+                return;
+            }
+
+            _bridge.BaseUrl = target.Endpoint;
+            BridgeStatusDto? st = null;
+            bool needPair = string.IsNullOrEmpty(_bridge.Token);
+            if (!needPair) (st, needPair) = await _bridge.FetchStatusAsync();
+            if (needPair)
+            {
+                var (ok, err, _, name) = await _bridge.PairAsync();
+                if (!ok)
+                {
+                    AppLog.Write($"bridge pairing failed: {err}");
+                    Notice = err;
+                    return;
+                }
+                if (!string.IsNullOrEmpty(name)) BridgeName = name!;
+                SaveState(); // the Bridge hands out its token only once
+                (st, _) = await _bridge.FetchStatusAsync();
+            }
+            if (st is null)
+            {
+                Notice = $"{BridgeLabel(target)} rejected the request.";
+                return;
+            }
+            var sources = await _bridge.GetSourcesAsync();
+
+            if (_ctx != IntPtr.Zero || IsStreaming || IsConnecting) Disconnect();
+            BridgeMode = true;
+            BridgeName = st.BridgeName;
+            BridgeSources.Clear();
+            foreach (var s in sources) BridgeSources.Add(s);
+            BridgeSelectedSource = string.IsNullOrEmpty(st.SelectedSource) ? sources.FirstOrDefault()?.Id : st.SelectedSource;
+            RebuildBridgeSourceEntries(BridgeSelectedSource);
+            ErrorMessage = "";
+            ApplyBridgeStatus(st);
+            StartBridgePolling();
+            SaveState();
+            AppLog.Write("bridge mode entered");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"bridge switch failed: {ex.Message}");
+            Notice = $"Couldn't switch to {BridgeLabel(target)}: {ex.Message}";
+            return;
+        }
+        finally
+        {
+            BridgeBusy = false;
+        }
+        await DiscoverAsync();
+    }
+
+    private static string BridgeLabel(BridgeInfo info) =>
+        string.IsNullOrEmpty(info.Name) || info.Name == BridgeInfo.DefaultName ? "The Bridge" : info.Name;
+
+    public void ExitBridgeMode()
+    {
+        if (BridgeMode && (IsStreaming || IsConnecting))
+            _ = _bridge.DisconnectAsync();
+        StopBridgePolling();
+        BridgeMode = false;
+        BridgeVersion = "";
+        BridgeLibVersion = "";
+        Notice = "";
+        Phase = PhaseKind.Idle;
+        ConnectedDeviceName = "";
+        SaveState();
+        _ = DiscoverAsync(); // the list still holds what the Bridge could see
+    }
+
+    private void StartBridgePolling()
+    {
+        StopBridgePolling();
+        _bridgePollCts = new CancellationTokenSource();
+        var ct = _bridgePollCts.Token;
+        _ = Task.Run(async () =>
+        {
+            int failures = 0;
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    var st = await _bridge.GetStatusAsync();
+                    if (st is not null)
+                    {
+                        bool recovered = failures >= 3;
+                        failures = 0;
+                        Post(() =>
+                        {
+                            if (recovered) Notice = "";
+                            ApplyBridgeStatus(st);
+                        });
+                    }
+                    else if (++failures == 3)
+                    {
+                        Post(() =>
+                        {
+                            if (BridgeMode) Notice = "Lost contact with the Bridge. Press Local to go back to this PC.";
+                        });
+                    }
+                }
+                catch { }
+                try { await Task.Delay(500, ct); }
+                catch { break; }
+            }
+        }, ct);
+    }
+
+    private void StopBridgePolling()
+    {
+        _bridgePollCts?.Cancel();
+        _bridgePollCts?.Dispose();
+        _bridgePollCts = null;
+    }
+
+    private void ApplyBridgeStatus(BridgeStatusDto? st)
+    {
+        if (st is null || !BridgeMode) return; // a late poll must not overwrite the local session
+        BridgeName = st.BridgeName;
+        BridgeVersion = st.Version;
+        BridgeLibVersion = st.LibVersion;
+        VolumeValue = st.Volume;
+        VolumeReported = st.VolumeReported;
+        LatencyAuto = st.LatencyAuto;
+        LatencyMs = st.LatencyMs;
+        LatencyNowMs = (uint)st.LatencyNowMs;
+        LatencyOwnMs = st.CaptureMs + st.Queued * 1000u / 44100u;
+        StatUnderruns = st.Underruns;
+        StatDropped = st.Dropped;
+        StatQueued = st.Queued;
+        BridgeSelectedSource = st.SelectedSource;
+        ConnectedDeviceName = string.IsNullOrEmpty(st.ReceiverName) ? st.ReceiverHost : st.ReceiverName;
+        Phase = st.Phase switch
+        {
+            "connecting" => PhaseKind.Connecting,
+            "streaming" => PhaseKind.Streaming,
+            "error" => PhaseKind.Error,
+            _ => PhaseKind.Idle
+        };
+        if (Phase == PhaseKind.Error && !string.IsNullOrEmpty(st.Error))
+            ErrorMessage = st.Error;
+        if (!string.IsNullOrEmpty(st.ReceiverHost))
+        {
+            ManualHost = st.ReceiverHost;
+            ManualPort = st.ReceiverPort.ToString();
+        }
+    }
+
+    public async Task SelectBridgeSourceAsync(string id)
+    {
+        if (!BridgeMode || string.IsNullOrEmpty(id)) return;
+        await _bridge.SelectSourceAsync(id);
+        BridgeSelectedSource = id;
+    }
+
+    public async Task ApplyBridgeSourceGainAsync(BridgeSourceEntry entry)
+    {
+        if (!BridgeMode || string.IsNullOrEmpty(entry.SourceId)) return;
+        try
+        {
+            await _bridge.SetSourceGainAsync(entry.SourceId, (int)Math.Round(entry.GainPercent));
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+            Phase = PhaseKind.Error;
+        }
+    }
+
+    public void AddBridgeSource()
+    {
+        if (!BridgeMode || BridgeSources.Count == 0) return;
+        var entry = NewBridgeSourceEntry(BridgeSources[0].Id);
+        entry.PropertyChanged += OnBridgeEntryChanged;
+        BridgeSourceEntries.Add(entry);
+        _ = SelectBridgeSourceAsync(entry.SourceId);
+    }
+
+    public void RemoveBridgeSource(BridgeSourceEntry entry)
+    {
+        entry.PropertyChanged -= OnBridgeEntryChanged;
+        BridgeSourceEntries.Remove(entry);
+        var next = BridgeSourceEntries.FirstOrDefault(e => e.Enabled) ?? BridgeSourceEntries.FirstOrDefault();
+        if (next is not null)
+            _ = SelectBridgeSourceAsync(next.SourceId);
+    }
+
+    private void RebuildBridgeSourceEntries(string? selectedId)
+    {
+        foreach (var e in BridgeSourceEntries)
+            e.PropertyChanged -= OnBridgeEntryChanged;
+        BridgeSourceEntries.Clear();
+        if (BridgeSources.Count == 0) return;
+        var id = selectedId ?? BridgeSources[0].Id;
+        var entry = NewBridgeSourceEntry(id);
+        entry.PropertyChanged += OnBridgeEntryChanged;
+        BridgeSourceEntries.Add(entry);
+    }
+
+    private BridgeSourceEntry NewBridgeSourceEntry(string sourceId)
+    {
+        var entry = new BridgeSourceEntry { Enabled = true, SourceId = sourceId };
+        foreach (var s in BridgeSources)
+            entry.PickerItems.Add(new SourceOption { Id = s.Id, Label = s.Label });
+        entry.SelectedOption = entry.PickerItems.FirstOrDefault(o => o.Id == sourceId)
+            ?? entry.PickerItems.FirstOrDefault();
+        if (entry.SelectedOption is not null)
+            entry.SourceId = entry.SelectedOption.Id;
+        return entry;
+    }
+
+    private void OnBridgeEntryChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (sender is not BridgeSourceEntry entry) return;
+        if (e.PropertyName is nameof(BridgeSourceEntry.SourceId) or nameof(BridgeSourceEntry.SelectedOption)
+            or nameof(BridgeSourceEntry.Enabled))
+        {
+            if (entry.Enabled && !string.IsNullOrEmpty(entry.SourceId))
+                _ = SelectBridgeSourceAsync(entry.SourceId);
+        }
     }
 
     public void Select(DeviceInfo device)
@@ -336,7 +747,43 @@ public sealed partial class Poller : ObservableObject
     public void Connect()
     {
         var host = ManualHost.Trim();
-        if (host.Length == 0 || _ctx != IntPtr.Zero) return;
+        if (host.Length == 0) return;
+
+        if (BridgeMode)
+        {
+            if (IsConnecting || IsStreaming) return;
+            ushort bport = ushort.TryParse(ManualPort, out var bp) ? bp : (ushort)7000;
+            Phase = PhaseKind.Connecting;
+            ErrorMessage = "";
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _bridge.SetLatencyAsync(LatencyAuto, (int)LatencyMs);
+                    await _bridge.SetVolumeAsync((int)Math.Round(VolumeValue));
+                    await _bridge.ConnectAsync(host, bport);
+                    Post(() =>
+                    {
+                        ConnectedDeviceName = SelectedId is not null
+                            ? Devices.FirstOrDefault(d => d.Id == SelectedId)?.DisplayName ?? host
+                            : host;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Post(() =>
+                    {
+                        ErrorMessage = ex.Message;
+                        Phase = PhaseKind.Error;
+                    });
+                }
+            });
+            return;
+        }
+
+        if (IsConnecting || IsStreaming) return;
+        Notice = "";
+        if (_ctx != IntPtr.Zero) CleanupConnection(); // never let a leftover session block reconnecting
         if (SelectedId is not null)
         {
             var dev = Devices.FirstOrDefault(d => d.Id == SelectedId);
@@ -380,6 +827,7 @@ public sealed partial class Poller : ObservableObject
                 if (_connectInFlightGen == gen) _connectInFlightGen = 0;
                 if (gen != _connectGen)
                 {
+                    if (_ctx == c) _ctx = IntPtr.Zero;
                     Lib.akicast_destroy(c);
                     return;
                 }
@@ -410,6 +858,12 @@ public sealed partial class Poller : ObservableObject
 
     public void Disconnect()
     {
+        if (BridgeMode)
+        {
+            _ = _bridge.DisconnectAsync();
+            Phase = PhaseKind.Idle;
+            return;
+        }
         ++_connectGen;
         CleanupConnection();
         Phase = PhaseKind.Idle;
@@ -599,7 +1053,7 @@ public sealed partial class Poller : ObservableObject
             {
                 SourceKind.App => CreateAppWorker(entry),
                 SourceKind.Input => CreateInputWorker(entry),
-                _ => new WasapiDeviceCapture(new WasapiLoopbackCapture(),
+                _ => new WasapiDeviceCapture(new EventLoopbackCapture(),
                     samples => OnSamples(entry, samples),
                     msg => OnWorkerError(entry, msg))
             };
@@ -621,7 +1075,7 @@ public sealed partial class Poller : ObservableObject
         {
             throw new InvalidOperationException($"input device not found: {entry.TargetId}");
         }
-        return new WasapiDeviceCapture(new WasapiCapture(device),
+        return new WasapiDeviceCapture(new WasapiCapture(device, true),
             samples => OnSamples(entry, samples),
             msg => OnWorkerError(entry, msg));
     }
@@ -661,9 +1115,14 @@ public sealed partial class Poller : ObservableObject
 
     public void ApplyVolume()
     {
+        int value = (int)Math.Round(VolumeValue);
+        if (BridgeMode)
+        {
+            _ = _bridge.SetVolumeAsync(value);
+            return;
+        }
         var c = _ctx;
         if (c == IntPtr.Zero) return;
-        int value = (int)Math.Round(VolumeValue);
         Lib.akicast_set_volume(c, value);
         var now = DateTime.Now;
         if (value != _lastLoggedVolume && (now - _lastVolumeLog).TotalSeconds >= 1)
@@ -676,6 +1135,11 @@ public sealed partial class Poller : ObservableObject
 
     public void ApplyLatency()
     {
+        if (BridgeMode)
+        {
+            _ = _bridge.SetLatencyAsync(LatencyAuto, (int)LatencyMs);
+            return;
+        }
         var c = _ctx;
         if (c == IntPtr.Zero) return;
         if (LatencyAuto) Lib.akicast_set_latency_auto(c);
@@ -688,6 +1152,13 @@ public sealed partial class Poller : ObservableObject
 
     public void LatencyModeChanged()
     {
+        if (BridgeMode)
+        {
+            if (!LatencyAuto)
+                LatencyMs = Math.Max(32, LatencyNowMs > 0 ? LatencyNowMs : LatencyMs);
+            ApplyLatency();
+            return;
+        }
         var c = _ctx;
         if (c == IntPtr.Zero) return;
         if (LatencyAuto)

@@ -19,6 +19,7 @@ Lives in the notification area. Click the tray icon for the popup: pick a receiv
 - Live stats: silence insertions, dropped frames, buffered frames
 - MMCSS Pro Audio on capture/mix threads, 1 ms timer while streaming
 - Inbound UDP firewall rule via UAC on first launch (required for AirPlay timing/control)
+- **AkiCast Bridge** remote: when a Bridge is on the LAN, **Bridge** appears top-right — pair once, then the same UI controls the Mini (banner: *Controlling Bridge · …*). Local capture pauses; sources become the Bridge’s detected inputs, with per-source gain. **Local** exits Bridge mode.
 
 ## Stack
 
@@ -63,8 +64,9 @@ Assets/AppIcon.ico
 native/               akicast.dll (+ OpenSSL) — copy from lib build
 App.xaml(.cs)         tray lifetime, single-instance, popup show/hide
 MainWindow.*          borderless tray popup host
-MainPage.*            discover / connect / sources / stream UI
-Poller.cs             native session, mixer, persistence
+MainPage.*            discover / connect / sources / stream UI (+ Bridge mode)
+Poller.cs             native session, mixer, persistence, Bridge remote
+BridgeClient.cs       Bridge mDNS browse + HTTP API client
 AudioCapture.cs       WASAPI system / app / input workers + resample
 AudioSources.cs       source entries, rings, picker lists
 Perf.cs               MMCSS + 1 ms timer + FloatRing

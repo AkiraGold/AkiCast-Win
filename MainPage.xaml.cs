@@ -28,9 +28,11 @@ public sealed partial class MainPage : Page
         StreamExpander.Expanding += (_, _) => DispatcherQueue.TryEnqueue(() => ((App)Application.Current).RefitPopup());
         StreamExpander.Collapsed += (_, _) => DispatcherQueue.TryEnqueue(() => ((App)Application.Current).RefitPopup());
         DeviceList.ItemsSource = _poller.Devices;
-        LibVersionText.Text = "AkiCast-lib v" + _poller.LibVersion;
+        LibVersionText.Text = $"AkiCast Win v{App.Version}\nAkiCast-lib v{_poller.LibVersion}";
+        AppLog.Write($"app version={App.Version} lib={_poller.LibVersion}");
         UpdateUI();
         _ = _poller.RefreshPickersAsync();
+        _poller.StartBridgeWatcher();
         _ready = true;
         _ = SafeDiscover();
     }
@@ -60,8 +62,26 @@ public sealed partial class MainPage : Page
             _ => GrayBrush
         };
 
-        ErrorBar.IsOpen = _poller.Phase == PhaseKind.Error;
-        if (ErrorBar.IsOpen) ErrorBar.Message = _poller.ErrorMessage;
+        bool failed = _poller.Phase == PhaseKind.Error;
+        ErrorBar.IsOpen = failed || _poller.Notice.Length > 0;
+        ErrorBar.Severity = failed ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
+        if (ErrorBar.IsOpen) ErrorBar.Message = failed ? _poller.ErrorMessage : _poller.Notice;
+
+        BridgeBanner.IsOpen = _poller.BridgeMode;
+        BridgeBanner.Title = _poller.BridgeBannerText;
+        LibVersionText.Text = $"AkiCast Win v{App.Version}\nAkiCast-lib v{_poller.LibVersion}"
+            + (_poller.BridgeMode && _poller.BridgeVersion.Length > 0
+                ? $"\nAkiCast Bridge v{_poller.BridgeVersion} (lib v{_poller.BridgeLibVersion})"
+                : "");
+        BridgeButton.Visibility = _poller.BridgeAvailable ? Visibility.Visible : Visibility.Collapsed;
+        BridgeButton.Content = _poller.BridgeMode ? "Local" : "Bridge";
+        BridgeButton.IsEnabled = !_poller.BridgeBusy;
+        LocalSourcesPanel.Visibility = _poller.BridgeMode ? Visibility.Collapsed : Visibility.Visible;
+        BridgeSourcesPanel.Visibility = _poller.BridgeMode ? Visibility.Visible : Visibility.Collapsed;
+        BridgeSourcesEmptyText.Visibility = _poller.BridgeSources.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        AddBridgeSourceButton.Visibility = _poller.BridgeSources.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        LatencyBreakdownText.Text =
+            $"{_poller.LatencyNowMs} receiver buffer + ~{_poller.LatencyOwnMs} ms from {(_poller.BridgeMode ? "the Bridge" : "this PC")}";
 
         bool streaming = _poller.IsStreaming;
         bool connecting = _poller.IsConnecting;
@@ -100,7 +120,6 @@ public sealed partial class MainPage : Page
         if (!streaming) return;
 
         HeroLatencyText.Text = _poller.LatencyEstimateMs.ToString();
-        LatencyBreakdownText.Text = $"{_poller.LatencyNowMs} receiver buffer + ~{_poller.LatencyOwnMs} ms from this PC";
         ReceiverVolumePanel.Visibility = _poller.VolumeReported >= 0 ? Visibility.Visible : Visibility.Collapsed;
         if (_poller.VolumeReported >= 0) ReceiverVolumeText.Text = _poller.VolumeReported.ToString();
 
@@ -138,6 +157,14 @@ public sealed partial class MainPage : Page
 
     private void DiscoverButton_Click(object sender, RoutedEventArgs e) => _ = SafeDiscover();
 
+    private async void BridgeButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_poller.BridgeMode) _poller.ExitBridgeMode();
+        else await _poller.EnterBridgeModeAsync();
+        UpdateUI();
+        ((App)Application.Current).RefitPopup();
+    }
+
     private void ConnectButton_Click(object sender, RoutedEventArgs e)
     {
         if (_poller.IsConnecting) _poller.Disconnect();
@@ -148,14 +175,24 @@ public sealed partial class MainPage : Page
 
     private void AddSourceButton_Click(object sender, RoutedEventArgs e) => _poller.AddSource();
 
+    private void AddBridgeSourceButton_Click(object sender, RoutedEventArgs e) => _poller.AddBridgeSource();
+
     private void RemoveSource_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: AudioSourceEntry entry }) _poller.RemoveSource(entry);
     }
 
-    private void GainSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    private void RemoveBridgeSource_Click(object sender, RoutedEventArgs e)
     {
-        _poller.PersistState();
+        if (sender is Button { Tag: BridgeSourceEntry entry }) _poller.RemoveBridgeSource(entry);
+    }
+
+    private async void GainSlider_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        if (sender is Slider { Tag: BridgeSourceEntry entry })
+            await _poller.ApplyBridgeSourceGainAsync(entry);
+        else
+            _poller.PersistState();
     }
 
     private void HostBox_TextChanged(object sender, TextChangedEventArgs e)

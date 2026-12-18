@@ -18,12 +18,18 @@
                     <Image Width="20" Height="20" Source="Assets/AppIcon.ico" />
                     <TextBlock Text="AkiCast" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
                 </StackPanel>
-                <Border x:Name="StatusPill" HorizontalAlignment="Right" VerticalAlignment="Center"
-                        CornerRadius="9" Padding="8,3" Background="Gray">
-                    <TextBlock x:Name="StatusPillText" Text="Idle" FontSize="12" FontWeight="SemiBold" Foreground="White" />
-                </Border>
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="BridgeButton" Content="Bridge" Click="BridgeButton_Click"
+                            Visibility="Collapsed" VerticalAlignment="Center" Padding="10,4" />
+                    <Border x:Name="StatusPill" VerticalAlignment="Center" HorizontalAlignment="Center"
+                            CornerRadius="9" Padding="8,3" Background="Gray">
+                        <TextBlock x:Name="StatusPillText" Text="Idle" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                    </Border>
+                </StackPanel>
             </Grid>
 
+            <InfoBar x:Name="BridgeBanner" Severity="Informational" IsOpen="False" IsClosable="False"
+                     Title="Controlling Bridge" />
             <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="False" />
           </StackPanel>
 
@@ -98,6 +104,65 @@
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </Grid>
 
+                <StackPanel x:Name="BridgeSourcesPanel" Spacing="8" Visibility="Collapsed">
+                    <TextBlock Text="Audio sources" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock x:Name="BridgeSourcesEmptyText" Text="No capture inputs are available on the Bridge."
+                               Visibility="Collapsed"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                    <ItemsRepeater x:Name="BridgeSourcesList" ItemsSource="{x:Bind _poller.BridgeSourceEntries}">
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="local:BridgeSourceEntry">
+                                <Border Margin="0,4" Padding="12,10" CornerRadius="8"
+                                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                    <Grid RowSpacing="8" ColumnSpacing="10">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <ToggleSwitch Grid.Row="0" Grid.Column="0" IsOn="{x:Bind Enabled, Mode=TwoWay}"
+                                                      MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
+                                        <ComboBox Grid.Row="0" Grid.Column="1" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                                  ItemsSource="{x:Bind PickerItems}" DisplayMemberPath="Label"
+                                                  SelectedItem="{x:Bind SelectedOption, Mode=TwoWay}"
+                                                  PlaceholderText="Choose Bridge input…" />
+                                        <Button Grid.Row="0" Grid.Column="2" Content="✕" Click="RemoveBridgeSource_Click"
+                                                Tag="{x:Bind}" VerticalAlignment="Center" />
+
+                                        <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="44" />
+                                            </Grid.ColumnDefinitions>
+                                            <SymbolIcon Symbol="Volume" VerticalAlignment="Center" />
+                                            <Slider Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
+                                                    Value="{x:Bind GainPercent, Mode=TwoWay}" VerticalAlignment="Center"
+                                                    ManipulationCompleted="GainSlider_ManipulationCompleted"
+                                                    Tag="{x:Bind}" />
+                                            <TextBlock Grid.Column="2" Text="{x:Bind GainText, Mode=OneWay}" TextAlignment="Right"
+                                                       VerticalAlignment="Center"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+
+                    <Button x:Name="AddBridgeSourceButton" Content="+ Add source" Click="AddBridgeSourceButton_Click"
+                            HorizontalAlignment="Left" />
+                </StackPanel>
+
+                <StackPanel x:Name="LocalSourcesPanel" Spacing="8">
                 <TextBlock Text="Audio sources" FontSize="12" FontWeight="SemiBold"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
@@ -157,6 +222,7 @@
                 </ItemsRepeater>
 
                 <Button x:Name="AddSourceButton" Content="+ Add source" Click="AddSourceButton_Click" HorizontalAlignment="Left" />
+                </StackPanel>
 
                 <Expander x:Name="StreamExpander" Header="Stream" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                     <StackPanel Spacing="10" Margin="0,8,0,0">

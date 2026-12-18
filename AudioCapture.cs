@@ -120,6 +120,16 @@ internal sealed class ResamplePump
     }
 }
 
+/* Event-driven system loopback. NAudio's WasapiLoopbackCapture polls at half its 100 ms buffer, so audio
+   arrives in ~60 ms lumps that drain the library's sender queue; events deliver every ~10 ms. */
+internal sealed class EventLoopbackCapture : WasapiCapture
+{
+    public EventLoopbackCapture() : base(WasapiLoopbackCapture.GetDefaultLoopbackCaptureDevice(), true) { }
+
+    protected override AudioClientStreamFlags GetAudioClientStreamFlags() =>
+        AudioClientStreamFlags.Loopback | base.GetAudioClientStreamFlags();
+}
+
 internal sealed class WasapiDeviceCapture : ISourceWorker
 {
     private readonly IWaveIn _capture;
