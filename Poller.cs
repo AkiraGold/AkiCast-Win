@@ -85,14 +85,13 @@ public sealed partial class Poller : ObservableObject
         {
             if (SetProperty(ref _phase, value))
             {
-                OnPropertyChanged(nameof(StatusText));
                 OnPropertyChanged(nameof(IsStreaming));
                 OnPropertyChanged(nameof(IsConnecting));
             }
         }
     }
 
-    public string StatusText => Phase switch
+    private static string PhaseText(PhaseKind p) => p switch
     {
         PhaseKind.Connecting => "Connecting",
         PhaseKind.Streaming => "Streaming",
@@ -102,6 +101,26 @@ public sealed partial class Poller : ObservableObject
 
     public bool IsStreaming => Phase == PhaseKind.Streaming;
     public bool IsConnecting => Phase == PhaseKind.Connecting;
+
+    private PhaseKind _bridgePhase = PhaseKind.Idle;
+    public PhaseKind BridgePhase { get => _bridgePhase; private set => SetProperty(ref _bridgePhase, value); }
+    public bool BridgeStreaming => BridgePhase == PhaseKind.Streaming;
+    public bool BridgeConnecting => BridgePhase == PhaseKind.Connecting;
+
+    private string _bridgeDeviceName = "";
+    public string BridgeDeviceName { get => _bridgeDeviceName; private set => SetProperty(ref _bridgeDeviceName, value); }
+
+    /* The session the window shows: the Bridge's in Bridge mode, this PC's otherwise. */
+    public PhaseKind ViewPhase => BridgeMode ? BridgePhase : Phase;
+    public bool ViewStreaming => ViewPhase == PhaseKind.Streaming;
+    public bool ViewConnecting => ViewPhase == PhaseKind.Connecting;
+    public string ViewStatusText => PhaseText(ViewPhase);
+    public string ViewDeviceName => BridgeMode ? BridgeDeviceName : ConnectedDeviceName;
+
+    /* Both sessions are listed whatever view is shown, so a stream is never hidden by the other one. */
+    public string LocalSessionText => IsStreaming || IsConnecting ? SessionLine("This PC", Phase, ConnectedDeviceName) : "";
+    public string BridgeSessionText => BridgeStreaming || BridgeConnecting ? SessionLine("Bridge", BridgePhase, BridgeDeviceName) : "";
+    private static string SessionLine(string who, PhaseKind phase, string device) => $"{who} · {PhaseText(phase)} · {device}";
 
     private string _errorMessage = "";
     public string ErrorMessage { get => _errorMessage; set => SetProperty(ref _errorMessage, value); }
@@ -127,6 +146,64 @@ public sealed partial class Poller : ObservableObject
 
     private double _latencyMs = 100;
     public double LatencyMs { get => _latencyMs; set => SetProperty(ref _latencyMs, value); }
+
+    /* Stream format on show: this PC's choice, or the Bridge's while controlling it. */
+    private int _streamRate = 44100;
+    public int StreamRate { get => _streamRate; private set => SetProperty(ref _streamRate, value); }
+
+    private int _streamBits = 16;
+    public int StreamBits { get => _streamBits; private set => SetProperty(ref _streamBits, value); }
+
+    private int _localRate = 44100;
+    private int _localBits = 16;
+    private string _sessionHost = ""; // receiver the local session was opened to
+    private ushort _sessionPort;
+    private string _bridgeHost = ""; // receiver the Bridge last reported
+    private ushort _bridgePort;
+    /* What the window showed for this PC, kept while Bridge mode replaces it. */
+    private sealed record LocalView(List<DeviceInfo> Devices, string? SelectedId, string Host, string Port,
+        double Volume, bool LatencyAuto, double LatencyMs);
+    private LocalView? _localView;
+    private int _sessionRate = 44100; // rate the current local session was opened with
+    private bool _bridgeFormatPending;
+
+    private static bool IsValidFormat(int rate, int bits) => rate is 44100 or 48000 && bits is 16 or 24;
+
+    /// <summary>The format is fixed for a session, so changing it mid-stream reconnects.</summary>
+    public async Task SetFormatAsync(int rate, int bits)
+    {
+        if (!IsValidFormat(rate, bits) || (rate == StreamRate && bits == StreamBits) || ViewConnecting) return;
+        if (BridgeMode)
+        {
+            if (_bridgeFormatPending) return;
+            _bridgeFormatPending = true; // a poll answered meanwhile still carries the old format
+            (int oldRate, int oldBits) = (StreamRate, StreamBits);
+            (StreamRate, StreamBits) = (rate, bits);
+            try
+            {
+                await _bridge.SetFormatAsync(rate, bits);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"bridge format failed: {ex.Message}");
+                if (!BridgeMode) return; // already back on this PC, which shows its own format
+                (StreamRate, StreamBits) = (oldRate, oldBits);
+                Notice = "The Bridge couldn't change the audio format.";
+            }
+            finally
+            {
+                _bridgeFormatPending = false;
+            }
+            return;
+        }
+        (_localRate, _localBits) = (rate, bits);
+        (StreamRate, StreamBits) = (rate, bits);
+        SaveState();
+        AppLog.Write($"format {rate} Hz / {bits}-bit");
+        if (!IsStreaming) return;
+        Disconnect();
+        Connect();
+    }
 
     private ulong _statUnderruns;
     public ulong StatUnderruns { get => _statUnderruns; set => SetProperty(ref _statUnderruns, value); }
@@ -204,7 +281,8 @@ public sealed partial class Poller : ObservableObject
         public ushort BridgePort { get; set; } = BridgeInfo.DefaultPort;
         public string? BridgeToken { get; set; }
         public string? BridgeName { get; set; }
-        public bool BridgeMode { get; set; }
+        public int StreamRate { get; set; } = 44100;
+        public int StreamBits { get; set; } = 16;
     }
 
     private readonly BridgeClient _bridge = new();
@@ -236,7 +314,7 @@ public sealed partial class Poller : ObservableObject
         }
     }
 
-    /* Last Bridge seen, kept while it is down so it can be probed and remembered; FoundBridge is only set while it answers. */
+    /* Last Bridge seen; kept while it is down so it can be probed. FoundBridge is set only while it answers. */
     private BridgeInfo? _knownBridge;
 
     public bool BridgeAvailable => FoundBridge is not null || BridgeMode;
@@ -283,22 +361,22 @@ public sealed partial class Poller : ObservableObject
         set => SetProperty(ref _bridgeSelectedSource, value);
     }
 
+    private bool _loadingState;
+
     private void LoadState()
     {
+        _loadingState = true;
         try
         {
             if (!File.Exists(StatePath)) return;
             var text = File.ReadAllText(StatePath);
-            bool legacySystemAudio = false;
-            try
-            {
-                using var doc = JsonDocument.Parse(text);
-                legacySystemAudio = doc.RootElement.TryGetProperty("SystemAudio", out var v)
-                    && v.ValueKind == JsonValueKind.True;
-            }
-            catch { }
             var state = JsonSerializer.Deserialize<PersistedState>(text);
             if (state is null) return;
+            if (IsValidFormat(state.StreamRate, state.StreamBits))
+            {
+                (_localRate, _localBits) = (state.StreamRate, state.StreamBits);
+                (StreamRate, StreamBits) = (_localRate, _localBits);
+            }
             foreach (var device in state.Devices) Devices.Add(device);
             foreach (var src in state.Sources)
             {
@@ -309,10 +387,6 @@ public sealed partial class Poller : ObservableObject
                     GainPercent = src.GainPercent,
                     Enabled = src.Enabled
                 });
-            }
-            if (Sources.Count == 0 && legacySystemAudio)
-            {
-                Sources.Add(new AudioSourceEntry { Kind = SourceKind.System, Enabled = true });
             }
             if (state.SelectedId is not null)
             {
@@ -336,27 +410,27 @@ public sealed partial class Poller : ObservableObject
                 BridgeName = _knownBridge.Name;
                 _bridge.BaseUrl = _knownBridge.Endpoint;
                 _bridge.Token = state.BridgeToken;
-                if (state.BridgeMode && !string.IsNullOrEmpty(state.BridgeToken))
-                {
-                    BridgeMode = true;
-                    StartBridgePolling();
-                }
             }
         }
         catch
         {
             // Corrupt or unreadable state: start clean rather than crash.
         }
+        finally
+        {
+            _loadingState = false;
+        }
     }
 
     private void SaveState()
     {
+        if (_loadingState) return; // filling Sources raises change events; half the state is not read yet
         try
         {
             var state = new PersistedState
             {
-                Devices = Devices.ToList(),
-                SelectedId = SelectedId,
+                Devices = _localView?.Devices ?? Devices.ToList(),
+                SelectedId = _localView is null ? SelectedId : _localView.SelectedId,
                 Sources = Sources.Select(e => new PersistedSource
                 {
                     Kind = e.Kind.ToString(),
@@ -368,14 +442,15 @@ public sealed partial class Poller : ObservableObject
                 BridgePort = _knownBridge?.Port ?? BridgeInfo.DefaultPort,
                 BridgeToken = _bridge.Token,
                 BridgeName = BridgeName,
-                BridgeMode = BridgeMode
+                StreamRate = _localRate,
+                StreamBits = _localBits
             };
             Directory.CreateDirectory(Path.GetDirectoryName(StatePath)!);
-            File.WriteAllText(StatePath, JsonSerializer.Serialize(state));
+            File.WriteAllText(StatePath + ".tmp", JsonSerializer.Serialize(state));
+            File.Move(StatePath + ".tmp", StatePath, true); // never leaves a half-written file
         }
         catch
         {
-            // Persistence is best-effort.
         }
     }
 
@@ -391,6 +466,7 @@ public sealed partial class Poller : ObservableObject
                 var results = await _bridge.GetReceiversAsync();
                 Post(() =>
                 {
+                    if (!BridgeMode) { RestartDiscovery(); return; }
                     Devices.Clear();
                     foreach (var device in results) Devices.Add(device);
                     if (SelectedId is not null && !results.Any(d => d.Id == SelectedId))
@@ -432,7 +508,6 @@ public sealed partial class Poller : ObservableObject
         }
         catch
         {
-            // Discovery failure leaves the remembered list untouched.
         }
         finally
         {
@@ -442,6 +517,7 @@ public sealed partial class Poller : ObservableObject
 
         Post(() =>
         {
+            if (BridgeMode) { RestartDiscovery(); return; }
             Devices.Clear();
             foreach (var device in resultsLocal) Devices.Add(device);
             if (SelectedId is not null && !resultsLocal.Any(d => d.Id == SelectedId))
@@ -451,6 +527,13 @@ public sealed partial class Poller : ObservableObject
             SaveState();
             Discovering = false;
         });
+    }
+
+    /* The view was switched while a search ran: its results belong to the other view's list. */
+    private void RestartDiscovery()
+    {
+        Discovering = false;
+        _ = DiscoverAsync();
     }
 
     public void StartBridgeWatcher()
@@ -478,6 +561,7 @@ public sealed partial class Poller : ObservableObject
                         {
                             _knownBridge = info;
                             FoundBridge = info;
+                            if (_bridgePollCts is null) StartBridgePolling();
                             if (string.IsNullOrEmpty(BridgeName) || BridgeName == BridgeInfo.DefaultName)
                                 BridgeName = string.IsNullOrEmpty(info.Name) ? BridgeInfo.DefaultName : info.Name;
                             OnPropertyChanged(nameof(BridgeAvailable));
@@ -533,7 +617,7 @@ public sealed partial class Poller : ObservableObject
             }
             var sources = await _bridge.GetSourcesAsync();
 
-            if (_ctx != IntPtr.Zero || IsStreaming || IsConnecting) Disconnect();
+            _localView = new LocalView(Devices.ToList(), SelectedId, ManualHost, ManualPort, VolumeValue, LatencyAuto, LatencyMs);
             BridgeMode = true;
             BridgeName = st.BridgeName;
             BridgeSources.Clear();
@@ -542,7 +626,7 @@ public sealed partial class Poller : ObservableObject
             RebuildBridgeSourceEntries(BridgeSelectedSource);
             ErrorMessage = "";
             ApplyBridgeStatus(st);
-            StartBridgePolling();
+            if (_bridgePollCts is null) StartBridgePolling();
             SaveState();
             AppLog.Write("bridge mode entered");
         }
@@ -562,19 +646,32 @@ public sealed partial class Poller : ObservableObject
     private static string BridgeLabel(BridgeInfo info) =>
         string.IsNullOrEmpty(info.Name) || info.Name == BridgeInfo.DefaultName ? "The Bridge" : info.Name;
 
+    /// <summary>Back to this PC. The Bridge keeps playing.</summary>
     public void ExitBridgeMode()
     {
-        if (BridgeMode && (IsStreaming || IsConnecting))
-            _ = _bridge.DisconnectAsync();
-        StopBridgePolling();
         BridgeMode = false;
         BridgeVersion = "";
         BridgeLibVersion = "";
+        (StreamRate, StreamBits) = (_localRate, _localBits);
+        if (_localView is { } local)
+        {
+            _localView = null;
+            Devices.Clear();
+            foreach (var device in local.Devices) Devices.Add(device);
+            SelectedId = local.SelectedId;
+            (ManualHost, ManualPort) = (local.Host, local.Port);
+            (VolumeValue, LatencyAuto, LatencyMs) = (local.Volume, local.LatencyAuto, local.LatencyMs);
+        }
+        var c = _ctx;
+        if (IsStreaming && c != IntPtr.Zero)
+        {
+            int volume = Lib.akicast_get_volume(c); // the HomePod's own buttons may have moved it meanwhile
+            if (volume >= 0) VolumeValue = volume;
+            _ = Task.Run(() => TickStats(c));
+        }
         Notice = "";
-        Phase = PhaseKind.Idle;
-        ConnectedDeviceName = "";
         SaveState();
-        _ = DiscoverAsync(); // the list still holds what the Bridge could see
+        _ = DiscoverAsync();
     }
 
     private void StartBridgePolling()
@@ -596,7 +693,7 @@ public sealed partial class Poller : ObservableObject
                         failures = 0;
                         Post(() =>
                         {
-                            if (recovered) Notice = "";
+                            if (recovered && BridgeMode) Notice = "";
                             ApplyBridgeStatus(st);
                         });
                     }
@@ -604,12 +701,13 @@ public sealed partial class Poller : ObservableObject
                     {
                         Post(() =>
                         {
+                            BridgePhase = PhaseKind.Idle;
                             if (BridgeMode) Notice = "Lost contact with the Bridge. Press Local to go back to this PC.";
                         });
                     }
                 }
                 catch { }
-                try { await Task.Delay(500, ct); }
+                try { await Task.Delay(BridgeMode ? 500 : 2000, ct); }
                 catch { break; }
             }
         }, ct);
@@ -624,31 +722,35 @@ public sealed partial class Poller : ObservableObject
 
     private void ApplyBridgeStatus(BridgeStatusDto? st)
     {
-        if (st is null || !BridgeMode) return; // a late poll must not overwrite the local session
-        BridgeName = st.BridgeName;
-        BridgeVersion = st.Version;
-        BridgeLibVersion = st.LibVersion;
-        VolumeValue = st.Volume;
-        VolumeReported = st.VolumeReported;
-        LatencyAuto = st.LatencyAuto;
-        LatencyMs = st.LatencyMs;
-        LatencyNowMs = (uint)st.LatencyNowMs;
-        LatencyOwnMs = st.CaptureMs + st.Queued * 1000u / 44100u;
-        StatUnderruns = st.Underruns;
-        StatDropped = st.Dropped;
-        StatQueued = st.Queued;
-        BridgeSelectedSource = st.SelectedSource;
-        ConnectedDeviceName = string.IsNullOrEmpty(st.ReceiverName) ? st.ReceiverHost : st.ReceiverName;
-        Phase = st.Phase switch
+        if (st is null) return;
+        BridgePhase = st.Phase switch
         {
             "connecting" => PhaseKind.Connecting,
             "streaming" => PhaseKind.Streaming,
             "error" => PhaseKind.Error,
             _ => PhaseKind.Idle
         };
-        if (Phase == PhaseKind.Error && !string.IsNullOrEmpty(st.Error))
+        BridgeDeviceName = string.IsNullOrEmpty(st.ReceiverName) ? st.ReceiverHost : st.ReceiverName;
+        if (!string.IsNullOrEmpty(st.ReceiverHost)) (_bridgeHost, _bridgePort) = (st.ReceiverHost, (ushort)st.ReceiverPort);
+        BridgeName = st.BridgeName;
+        BridgeVersion = st.Version;
+        BridgeLibVersion = st.LibVersion;
+        if (!BridgeMode) return; // the rest only describes the view
+        VolumeValue = st.Volume;
+        VolumeReported = st.VolumeReported;
+        LatencyAuto = st.LatencyAuto;
+        LatencyMs = st.LatencyMs;
+        LatencyNowMs = (uint)st.LatencyNowMs;
+        if (!_bridgeFormatPending)
+            (StreamRate, StreamBits) = (st.SampleRate, st.Bits);
+        LatencyOwnMs = st.CaptureMs + st.Queued * 1000u / (uint)st.SampleRate;
+        StatUnderruns = st.Underruns;
+        StatDropped = st.Dropped;
+        StatQueued = st.Queued;
+        BridgeSelectedSource = st.SelectedSource;
+        if (BridgePhase == PhaseKind.Error && !string.IsNullOrEmpty(st.Error))
             ErrorMessage = st.Error;
-        if (!string.IsNullOrEmpty(st.ReceiverHost))
+        if ((BridgeStreaming || BridgeConnecting) && !string.IsNullOrEmpty(st.ReceiverHost))
         {
             ManualHost = st.ReceiverHost;
             ManualPort = st.ReceiverPort.ToString();
@@ -671,8 +773,7 @@ public sealed partial class Poller : ObservableObject
         }
         catch (Exception ex)
         {
-            ErrorMessage = ex.Message;
-            Phase = PhaseKind.Error;
+            Notice = ex.Message;
         }
     }
 
@@ -751,9 +852,16 @@ public sealed partial class Poller : ObservableObject
 
         if (BridgeMode)
         {
-            if (IsConnecting || IsStreaming) return;
+            if (BridgeConnecting || BridgeStreaming) return;
             ushort bport = ushort.TryParse(ManualPort, out var bp) ? bp : (ushort)7000;
-            Phase = PhaseKind.Connecting;
+            // A receiver takes one sender, so a local stream to this same receiver must end first.
+            if (_ctx != IntPtr.Zero && _sessionHost == host && _sessionPort == bport)
+            {
+                ++_connectGen;
+                CleanupConnection();
+                Phase = PhaseKind.Idle;
+            }
+            BridgePhase = PhaseKind.Connecting;
             ErrorMessage = "";
             _ = Task.Run(async () =>
             {
@@ -764,7 +872,7 @@ public sealed partial class Poller : ObservableObject
                     await _bridge.ConnectAsync(host, bport);
                     Post(() =>
                     {
-                        ConnectedDeviceName = SelectedId is not null
+                        BridgeDeviceName = SelectedId is not null
                             ? Devices.FirstOrDefault(d => d.Id == SelectedId)?.DisplayName ?? host
                             : host;
                     });
@@ -774,7 +882,7 @@ public sealed partial class Poller : ObservableObject
                     Post(() =>
                     {
                         ErrorMessage = ex.Message;
-                        Phase = PhaseKind.Error;
+                        BridgePhase = PhaseKind.Error;
                     });
                 }
             });
@@ -790,18 +898,24 @@ public sealed partial class Poller : ObservableObject
             if (dev is not null && dev.Host != host) SelectedId = null;
         }
         ushort port = ushort.TryParse(ManualPort, out var parsed) ? parsed : (ushort)7000;
+        (_sessionHost, _sessionPort) = (host, port);
+        if (BridgeStreaming && _bridgeHost == host && _bridgePort == port) _ = _bridge.DisconnectAsync();
+        ConnectedDeviceName = Devices.FirstOrDefault(d => d.Id == SelectedId)?.DisplayName ?? host;
         Phase = PhaseKind.Connecting;
         ErrorMessage = "";
         bool useAuto = LatencyAuto;
         uint fixedMs = (uint)LatencyMs;
+        int rate = _sessionRate = _localRate;
+        int bits = _localBits;
         int gen = ++_connectGen;
         _connectInFlightGen = gen;
 
         Task.Run(() =>
         {
             Lib.akicast_config_init(out var cfg);
-            cfg.SampleRate = 44100;
+            cfg.SampleRate = (uint)rate;
             cfg.Channels = 2;
+            cfg.BitsPerSample = (ushort)bits;
             cfg.User = GCHandle.ToIntPtr(_selfHandle);
             cfg.OnEvent = EventFn;
             cfg.ConnectTimeoutMs = 15000;
@@ -821,7 +935,7 @@ public sealed partial class Poller : ObservableObject
             if (useAuto) Lib.akicast_set_latency_auto(c);
             else Lib.akicast_set_latency_ms(c, fixedMs);
             int rc = Lib.akicast_connect(c, host, port);
-            AppLog.Write($"connect finished gen={gen} rc={rc}");
+            AppLog.Write($"connect finished gen={gen} rc={rc} format={rate}/{bits}");
             Post(() =>
             {
                 if (_connectInFlightGen == gen) _connectInFlightGen = 0;
@@ -834,11 +948,8 @@ public sealed partial class Poller : ObservableObject
                 if (rc == 0)
                 {
                     Phase = PhaseKind.Streaming;
-                    ConnectedDeviceName = SelectedId is not null
-                        ? Devices.FirstOrDefault(d => d.Id == SelectedId)?.DisplayName ?? host
-                        : host;
                     int v = Lib.akicast_get_volume(c);
-                    if (v >= 0) VolumeValue = v;
+                    if (v >= 0 && !BridgeMode) VolumeValue = v;
                     StartStatsLoop();
                     StartMixer();
                     ReconcileWorkers();
@@ -861,12 +972,19 @@ public sealed partial class Poller : ObservableObject
         if (BridgeMode)
         {
             _ = _bridge.DisconnectAsync();
-            Phase = PhaseKind.Idle;
+            BridgePhase = PhaseKind.Idle;
             return;
         }
         ++_connectGen;
         CleanupConnection();
         Phase = PhaseKind.Idle;
+    }
+
+    /// <summary>Quit: ends this PC's stream only. A Bridge stream keeps playing.</summary>
+    public void Shutdown()
+    {
+        ++_connectGen;
+        CleanupConnection();
     }
 
     private void CleanupConnection()
@@ -891,9 +1009,11 @@ public sealed partial class Poller : ObservableObject
 
     private void OnNativeEvent(IntPtr ctx, int eventCode, int code, string message)
     {
+        // A new context can get the address of the one just destroyed, so the pointer alone is not enough.
+        int gen = Volatile.Read(ref _connectGen);
         Post(() =>
         {
-            if (ctx != _ctx) return;
+            if (gen != _connectGen || ctx != _ctx) return;
             if (eventCode == 2) // AKICAST_EVENT_DISCONNECTED
             {
                 bool wasActive = _ctx != IntPtr.Zero;
@@ -988,7 +1108,7 @@ public sealed partial class Poller : ObservableObject
         if (_mixer is not null) return;
         Perf.BeginFineTimer();
         System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
-        _mixer = new MixerFeeder(() => _mixerSnapshot, PushPcm, _mixerWake);
+        _mixer = new MixerFeeder(() => _mixerSnapshot, PushPcm, _mixerWake, _sessionRate);
         _mixer.Start();
     }
 
@@ -1053,7 +1173,7 @@ public sealed partial class Poller : ObservableObject
             {
                 SourceKind.App => CreateAppWorker(entry),
                 SourceKind.Input => CreateInputWorker(entry),
-                _ => new WasapiDeviceCapture(new EventLoopbackCapture(),
+                _ => new WasapiDeviceCapture(new EventLoopbackCapture(), _sessionRate,
                     samples => OnSamples(entry, samples),
                     msg => OnWorkerError(entry, msg))
             };
@@ -1075,7 +1195,7 @@ public sealed partial class Poller : ObservableObject
         {
             throw new InvalidOperationException($"input device not found: {entry.TargetId}");
         }
-        return new WasapiDeviceCapture(new WasapiCapture(device, true),
+        return new WasapiDeviceCapture(new WasapiCapture(device, true), _sessionRate,
             samples => OnSamples(entry, samples),
             msg => OnWorkerError(entry, msg));
     }
@@ -1086,7 +1206,7 @@ public sealed partial class Poller : ObservableObject
         {
             throw new InvalidOperationException($"invalid app pid: {entry.TargetId}");
         }
-        return new ProcessLoopbackCapture(pid,
+        return new ProcessLoopbackCapture(pid, _sessionRate,
             samples => OnSamples(entry, samples),
             msg => OnWorkerError(entry, msg));
     }
@@ -1100,12 +1220,12 @@ public sealed partial class Poller : ObservableObject
         });
     }
 
-    private void PushPcm(short[] samples, int frames)
+    private void PushPcm(float[] samples, int frames)
     {
         var c = _ctx;
         if (c == IntPtr.Zero || frames <= 0) return;
-        int rc = Lib.akicast_push_pcm(c, samples, (UIntPtr)frames);
-        if (rc < 0) AppLog.Write($"push_pcm rc={rc} frames={frames}");
+        int rc = Lib.akicast_push_f32_rate(c, samples, (UIntPtr)frames, (uint)_sessionRate);
+        if (rc < 0) AppLog.Write($"push rc={rc} frames={frames}");
         else System.Threading.Interlocked.Add(ref _pcmFramesPushed, frames);
     }
 
@@ -1208,12 +1328,14 @@ public sealed partial class Poller : ObservableObject
         Post(() =>
         {
             if (ok == 0)
+                AppLog.Write($"stats accepted={st.FramesAccepted} underruns={st.Underruns} dropped={st.FramesDropped} queued={st.QueuedFrames} vol={vol} lat={lat} pushed={_pcmFramesPushed}");
+            if (BridgeMode) return; // the window shows the Bridge's numbers
+            if (ok == 0)
             {
                 StatUnderruns = st.Underruns;
                 StatDropped = st.FramesDropped;
                 StatQueued = st.QueuedFrames;
-                LatencyOwnMs = OwnBaseMs + st.QueuedFrames * 1000u / 44100u;
-                AppLog.Write($"stats accepted={st.FramesAccepted} underruns={st.Underruns} dropped={st.FramesDropped} queued={st.QueuedFrames} vol={vol} lat={lat} pushed={_pcmFramesPushed}");
+                LatencyOwnMs = OwnBaseMs + st.QueuedFrames * 1000u / (uint)_sessionRate;
             }
             LatencyNowMs = lat;
             VolumeReported = vol;
@@ -1223,20 +1345,22 @@ public sealed partial class Poller : ObservableObject
 
 internal sealed class MixerFeeder
 {
-    private const int Rate = 44100;
     private const int MaxFloats = 8192;
 
     private readonly Func<IReadOnlyList<AudioSourceEntry>> _sources;
-    private readonly Action<short[], int> _push;
+    private readonly Action<float[], int> _push;
+    private readonly int _rate;
     private readonly AutoResetEvent _wake;
     private Thread? _thread;
     private volatile bool _stop;
 
-    public MixerFeeder(Func<IReadOnlyList<AudioSourceEntry>> sources, Action<short[], int> push, AutoResetEvent wake)
+    public MixerFeeder(Func<IReadOnlyList<AudioSourceEntry>> sources, Action<float[], int> push, AutoResetEvent wake,
+        int rate)
     {
         _sources = sources;
         _push = push;
         _wake = wake;
+        _rate = rate;
     }
 
     public void Start()
@@ -1260,7 +1384,6 @@ internal sealed class MixerFeeder
         using var boost = Perf.BoostAudioThread();
         var mix = new float[MaxFloats];
         var tmp = new float[MaxFloats];
-        var output = new short[MaxFloats];
         long freq = Stopwatch.Frequency;
         bool clocked = false;
         long clockStart = 0;
@@ -1295,8 +1418,8 @@ internal sealed class MixerFeeder
                     clockStart = now;
                     emitted = 0;
                 }
-                long due = (now - clockStart) * Rate / freq - emitted;
-                if (due > Rate / 4)
+                long due = (now - clockStart) * _rate / freq - emitted;
+                if (due > _rate / 4)
                 {
                     clockStart = now;
                     emitted = 0;
@@ -1312,7 +1435,7 @@ internal sealed class MixerFeeder
                 foreach (var e in list)
                 {
                     if (!e.Enabled) continue;
-                    int n = e.PullClocked(tmp.AsSpan(0, want));
+                    int n = e.PullClocked(tmp.AsSpan(0, want), _rate * 2 / 50);
                     if (n == 0) continue;
                     any = true;
                     Accumulate(mix, tmp, n, (float)(e.GainPercent / 100.0));
@@ -1322,13 +1445,8 @@ internal sealed class MixerFeeder
             }
 
             if (outFloats < 2) continue;
-            for (int i = 0; i < outFloats; i++)
-            {
-                float v = mix[i];
-                output[i] = (short)(v >= 1f ? 32767 : v <= -1f ? -32767 : v * 32767f);
-                mix[i] = 0f;
-            }
-            _push(output, outFloats / 2);
+            _push(mix, outFloats / 2); // the library clips and rounds to the stream's bit depth
+            Array.Clear(mix, 0, outFloats);
         }
     }
 

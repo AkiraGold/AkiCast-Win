@@ -23,7 +23,7 @@ internal static class FirewallAccess
         {
             var ok = AddRuleForCurrentExe();
             AppLog.Write($"firewall ensure-elevated ok={ok}");
-            return true; // caller should exit
+            return true;
         }
 
         try
@@ -64,14 +64,12 @@ internal static class FirewallAccess
         }
         catch (Exception ex)
         {
-            // User cancelled UAC
             AppLog.Write($"firewall: elevation cancelled/failed: {ex.Message}");
         }
     }
 
     private static bool HasAllowRule(string exePath)
     {
-        // Listing rules does not require admin.
         var psi = new ProcessStartInfo
         {
             FileName = "powershell",

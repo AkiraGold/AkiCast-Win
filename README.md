@@ -8,7 +8,7 @@ Lives in the notification area. Click the tray icon for the popup: pick a receiv
 
 ![Streaming](docs/screenshots/connected.png)
 
-![Stream details](docs/screenshots/connected-stream.png)
+![Bridge](docs/screenshots/bridge.png)
 
 ## What it does
 
@@ -16,6 +16,7 @@ Lives in the notification area. Click the tray icon for the popup: pick a receiv
 - Mixable audio sources: system loopback, per-app loopback, input devices — each with enable + gain
 - Master volume and receiver-reported volume
 - Latency: auto or fixed (ms), with an estimated end-to-end readout
+- Audio quality: 44.1 or 48 kHz, 16 or 24-bit, remembered per PC (the Bridge keeps its own). Changing it while streaming reconnects
 - Live stats: silence insertions, dropped frames, buffered frames
 - MMCSS Pro Audio on capture/mix threads, 1 ms timer while streaming
 - Inbound UDP firewall rule via UAC on first launch (required for AirPlay timing/control)
@@ -24,7 +25,7 @@ Lives in the notification area. Click the tray icon for the popup: pick a receiv
 ## Stack
 
 - **Language:** C# / WinUI 3 (Windows App SDK), unpackaged self-contained
-- **Audio:** NAudio (WASAPI loopback / capture), WDL resampler → 44.1 kHz stereo
+- **Audio:** NAudio (WASAPI loopback / capture), float mixing at the stream rate (AkiCast-lib resamples sources that run at another rate)
 - **Native:** `akicast.dll` from [AkiCast-lib](https://github.com/AkiraGold/AkiCast-lib)
 - **Target:** `net10.0-windows10.0.26100.0` (min OS 10.0.17763), x64
 
@@ -75,6 +76,10 @@ Native.cs             P/Invoke for akicast.dll
 TrayIcon.cs           Shell_NotifyIcon
 AkiCastWin.csproj
 ```
+
+## Disclaimer
+
+AkiCast is an independent, unofficial project. It is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay, HomePod, Apple TV and HomeKit are trademarks of Apple Inc., used here only to describe compatibility with those products. The software is provided as is, without warranty. Use it only with devices and networks you own or are authorised to use.
 
 ## License
 

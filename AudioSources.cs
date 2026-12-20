@@ -55,7 +55,6 @@ public sealed partial class AudioSourceEntry : ObservableObject
         get => _gainPercent;
         set
         {
-            // 100% is unity; older saved values above that are clamped.
             if (SetProperty(ref _gainPercent, Math.Clamp(value, 0, 100)))
                 OnPropertyChanged(nameof(GainText));
         }
@@ -86,9 +85,9 @@ public sealed partial class AudioSourceEntry : ObservableObject
 
     public ObservableCollection<SourceOption> PickerItems { get; } = new();
 
-    /* ~200 ms of 44.1 kHz stereo: enough to absorb capture jitter and clock drift, never a latency sink. */
-    private readonly FloatRing _ring = new(44100 * 2 / 5, 2);
-    private const int PrimeFloats = 44100 * 2 / 50; /* 20 ms before a source joins a multi-source mix */
+    /* 200 ms of stereo at the highest stream rate: enough to absorb capture jitter and clock drift, never a
+       latency sink. */
+    private readonly FloatRing _ring = new(48000 * 2 / 5, 2);
     private bool _primed;
 
     internal string Fingerprint => $"{Kind}|{TargetId}";
@@ -99,12 +98,12 @@ public sealed partial class AudioSourceEntry : ObservableObject
     internal int DequeueInto(Span<float> dst) => _ring.Read(dst);
 
     /// <summary>Multi-source path: the mixer clock asks for a fixed amount; a source that runs dry re-buffers
-    /// instead of padding zeros into the middle of the music.</summary>
-    internal int PullClocked(Span<float> dst)
+    /// (up to <paramref name="primeFloats"/>) instead of padding zeros into the middle of the music.</summary>
+    internal int PullClocked(Span<float> dst, int primeFloats)
     {
         if (!_primed)
         {
-            if (_ring.Count < PrimeFloats) return 0;
+            if (_ring.Count < primeFloats) return 0;
             _primed = true;
         }
         int n = _ring.Read(dst);

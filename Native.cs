@@ -17,7 +17,7 @@ internal static class Lib
     {
         public uint SampleRate;
         public ushort Channels;
-        public ushort Pad0;
+        public ushort BitsPerSample;
         public IntPtr User;
         public EventFn? OnEvent;
         public uint ConnectTimeoutMs;
@@ -62,10 +62,11 @@ internal static class Lib
     internal static extern void akicast_disconnect(IntPtr ctx);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int akicast_push_pcm(IntPtr ctx, short[] samples, UIntPtr frames);
+    internal static extern int akicast_push_f32_rate(IntPtr ctx, [In] float[] interleaved, UIntPtr frames,
+        uint inputSampleRate);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr akicast_resampler_create(uint inputSampleRate);
+    internal static extern IntPtr akicast_resampler_create_to(uint inputSampleRate, uint outputSampleRate);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void akicast_resampler_destroy(IntPtr resampler);
@@ -91,9 +92,6 @@ internal static class Lib
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern uint akicast_get_latency_ms(IntPtr ctx);
-
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int akicast_is_connected(IntPtr ctx);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int akicast_discover(uint timeoutMs, DiscoverFn onDevice, IntPtr user);

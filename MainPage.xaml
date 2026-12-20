@@ -31,6 +31,10 @@
             <InfoBar x:Name="BridgeBanner" Severity="Informational" IsOpen="False" IsClosable="False"
                      Title="Controlling Bridge" />
             <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="False" />
+            <TextBlock x:Name="LocalSessionText" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <TextBlock x:Name="BridgeSessionText" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
           </StackPanel>
 
             <StackPanel x:Name="DisconnectedPanel" Spacing="14">
@@ -273,6 +277,26 @@
                     </StackPanel>
                 </Expander>
             </StackPanel>
+
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Audio quality" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <ComboBox x:Name="RateBox" Grid.Column="1" MinWidth="112" SelectedIndex="0"
+                          AutomationProperties.Name="Sample rate" SelectionChanged="FormatBox_SelectionChanged">
+                    <ComboBoxItem Content="44.1 kHz" />
+                    <ComboBoxItem Content="48 kHz" />
+                </ComboBox>
+                <ComboBox x:Name="BitsBox" Grid.Column="2" MinWidth="96" SelectedIndex="0"
+                          AutomationProperties.Name="Bit depth" SelectionChanged="FormatBox_SelectionChanged">
+                    <ComboBoxItem Content="16-bit" />
+                    <ComboBoxItem Content="24-bit" />
+                </ComboBox>
+            </Grid>
 
             <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
 

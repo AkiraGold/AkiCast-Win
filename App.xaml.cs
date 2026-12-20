@@ -208,21 +208,24 @@ public partial class App : Application
     private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmod, WinEventDelegate lpfn, uint idProcess, uint idThread, uint flags);
 
     [DllImport("user32.dll")]
-    private static extern bool UnhookWindowsEventHook(IntPtr hhk);
+    private static extern bool UnhookWinEvent(IntPtr hhk);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
     public void ExitApp()
     {
-        try { SharedPoller?.Disconnect(); } catch { }
+        AppLog.Write("quit");
         if (_winEventHook != IntPtr.Zero)
         {
-            UnhookWindowsEventHook(_winEventHook);
+            UnhookWinEvent(_winEventHook);
             _winEventHook = IntPtr.Zero;
         }
+        // Gone from the screen first: ending the stream cleanly takes a moment.
+        HidePopup();
         _tray?.Dispose();
         _tray = null;
+        try { SharedPoller?.Shutdown(); } catch (Exception ex) { AppLog.Write($"quit: {ex.Message}"); }
         _window?.Close();
         Exit();
     }

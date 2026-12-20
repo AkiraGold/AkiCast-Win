@@ -85,13 +85,13 @@ internal sealed class RateAwareCapturePump : IDisposable
     private float[] _input = new float[8192];
     private float[] _output = new float[8192];
 
-    public RateAwareCapturePump(WaveFormat sourceFormat, SamplesSink sink)
+    public RateAwareCapturePump(WaveFormat sourceFormat, int outputRate, SamplesSink sink)
     {
         _channels = sourceFormat.Channels;
         _sink = sink;
-        _resampler = Lib.akicast_resampler_create((uint)sourceFormat.SampleRate);
+        _resampler = Lib.akicast_resampler_create_to((uint)sourceFormat.SampleRate, (uint)outputRate);
         if (_resampler == IntPtr.Zero)
-            throw new NotSupportedException($"Unable to create library resampler for {sourceFormat.SampleRate} Hz");
+            throw new NotSupportedException($"Unable to create library resampler from {sourceFormat.SampleRate} to {outputRate} Hz");
     }
 
     public void Push(ReadOnlySpan<float> source)
@@ -137,6 +137,7 @@ internal sealed class EventLoopbackCapture : WasapiCapture
 internal sealed class WasapiDeviceCapture : ISourceWorker
 {
     private readonly IWaveIn _capture;
+    private readonly int _outputRate;
     private readonly SamplesSink _onFloats;
     private readonly Action<string> _onError;
     private RateAwareCapturePump? _pump;
@@ -144,9 +145,10 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
     private bool _stopped;
     private IDisposable? _boost; // MMCSS on NAudio's capture thread; set on first callback
 
-    public WasapiDeviceCapture(IWaveIn capture, SamplesSink onFloats, Action<string> onError)
+    public WasapiDeviceCapture(IWaveIn capture, int outputRate, SamplesSink onFloats, Action<string> onError)
     {
         _capture = capture;
+        _outputRate = outputRate;
         _onFloats = onFloats;
         _onError = onError;
     }
@@ -161,7 +163,7 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
         }
         try
         {
-            _pump = new RateAwareCapturePump(fmt, _onFloats);
+            _pump = new RateAwareCapturePump(fmt, _outputRate, _onFloats);
             _capture.DataAvailable += OnDataAvailable;
             _capture.RecordingStopped += OnRecordingStopped;
             _capture.StartRecording();
@@ -216,15 +218,17 @@ internal sealed class WasapiDeviceCapture : ISourceWorker
 internal sealed class ProcessLoopbackCapture : ISourceWorker
 {
     private readonly uint _pid;
+    private readonly int _outputRate;
     private readonly SamplesSink _onFloats;
     private readonly Action<string> _onError;
     private Thread? _thread;
     private volatile bool _stop;
     private AudioClient? _client;
 
-    public ProcessLoopbackCapture(uint pid, SamplesSink onFloats, Action<string> onError)
+    public ProcessLoopbackCapture(uint pid, int outputRate, SamplesSink onFloats, Action<string> onError)
     {
         _pid = pid;
+        _outputRate = outputRate;
         _onFloats = onFloats;
         _onError = onError;
     }
@@ -284,7 +288,7 @@ internal sealed class ProcessLoopbackCapture : ISourceWorker
                 throw new NotSupportedException($"Unsupported mix format {mixFmt}");
 
             _client.Initialize(AudioClientShareMode.Shared, AudioClientStreamFlags.Loopback, 1000000, 0, mixFmt, Guid.Empty);
-            using var pump = new RateAwareCapturePump(mixFmt, _onFloats);
+            using var pump = new RateAwareCapturePump(mixFmt, _outputRate, _onFloats);
             var captureClient = _client.AudioCaptureClient;
             var raw = new byte[mixFmt.AverageBytesPerSecond / 20];
             float[] scratch = new float[raw.Length / 2];

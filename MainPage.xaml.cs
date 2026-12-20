@@ -15,6 +15,7 @@ public sealed partial class MainPage : Page
     private bool _suppressVolume;
     private bool _suppressFixed;
     private bool _suppressSelection;
+    private bool _suppressFormat;
 
     private static readonly SolidColorBrush GrayBrush = new(Microsoft.UI.Colors.Gray);
     private static readonly SolidColorBrush OrangeBrush = new(Microsoft.UI.Colors.Orange);
@@ -53,8 +54,8 @@ public sealed partial class MainPage : Page
 
     private void UpdateUI()
     {
-        StatusPillText.Text = _poller.StatusText;
-        StatusPill.Background = _poller.Phase switch
+        StatusPillText.Text = _poller.ViewStatusText;
+        StatusPill.Background = _poller.ViewPhase switch
         {
             PhaseKind.Connecting => OrangeBrush,
             PhaseKind.Streaming => GreenBrush,
@@ -62,7 +63,7 @@ public sealed partial class MainPage : Page
             _ => GrayBrush
         };
 
-        bool failed = _poller.Phase == PhaseKind.Error;
+        bool failed = _poller.ViewPhase == PhaseKind.Error;
         ErrorBar.IsOpen = failed || _poller.Notice.Length > 0;
         ErrorBar.Severity = failed ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
         if (ErrorBar.IsOpen) ErrorBar.Message = failed ? _poller.ErrorMessage : _poller.Notice;
@@ -83,24 +84,34 @@ public sealed partial class MainPage : Page
         LatencyBreakdownText.Text =
             $"{_poller.LatencyNowMs} receiver buffer + ~{_poller.LatencyOwnMs} ms from {(_poller.BridgeMode ? "the Bridge" : "this PC")}";
 
-        bool streaming = _poller.IsStreaming;
-        bool connecting = _poller.IsConnecting;
+        bool streaming = _poller.ViewStreaming;
+        bool connecting = _poller.ViewConnecting;
         ConnectButton.Content = connecting ? "Abort" : "Connect";
         ConnectButton.IsEnabled = connecting
             || !string.IsNullOrWhiteSpace(_poller.ManualHost);
         ConnectButton.Style = connecting ? null : this.Resources["AccentButtonStyle"] as Style;
         DisconnectedPanel.Visibility = streaming ? Visibility.Collapsed : Visibility.Visible;
-        ConnectedNameText.Text = _poller.ConnectedDeviceName;
+        ConnectedNameText.Text = _poller.ViewDeviceName;
+        LocalSessionText.Text = _poller.LocalSessionText;
+        LocalSessionText.Visibility = LocalSessionText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        BridgeSessionText.Text = _poller.BridgeSessionText;
+        BridgeSessionText.Visibility = BridgeSessionText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
 
-        DiscoverButton.IsEnabled = !_poller.Discovering && !streaming && !_poller.IsConnecting;
+        DiscoverButton.IsEnabled = !_poller.Discovering && !streaming && !connecting;
         DiscoverProgress.IsActive = _poller.Discovering;
 
-        bool controlsEnabled = !streaming && !_poller.IsConnecting;
+        bool controlsEnabled = !streaming && !connecting;
         DeviceList.IsEnabled = controlsEnabled;
         HostBox.IsEnabled = controlsEnabled;
         PortBox.IsEnabled = controlsEnabled;
         if (HostBox.Text != _poller.ManualHost) HostBox.Text = _poller.ManualHost;
         if (PortBox.Text != _poller.ManualPort) PortBox.Text = _poller.ManualPort;
+
+        RateBox.IsEnabled = BitsBox.IsEnabled = !connecting;
+        _suppressFormat = true;
+        RateBox.SelectedIndex = _poller.StreamRate == 48000 ? 1 : 0;
+        BitsBox.SelectedIndex = _poller.StreamBits == 24 ? 1 : 0;
+        _suppressFormat = false;
 
         EmptyPanel.Visibility = _poller.Devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyTitle.Text = _poller.Discovering ? "Listening for AirPlay receivers…" : "No AirPlay receivers found";
@@ -167,7 +178,7 @@ public sealed partial class MainPage : Page
 
     private void ConnectButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_poller.IsConnecting) _poller.Disconnect();
+        if (_poller.ViewConnecting) _poller.Disconnect();
         else _poller.Connect();
     }
 
@@ -229,6 +240,13 @@ public sealed partial class MainPage : Page
         _poller.LatencyAuto = auto;
         _poller.LatencyModeChanged();
         UpdateUI();
+    }
+
+    private async void FormatBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready || _suppressFormat) return;
+        await _poller.SetFormatAsync(RateBox.SelectedIndex == 1 ? 48000 : 44100, BitsBox.SelectedIndex == 1 ? 24 : 16);
+        UpdateUI(); // a refused change must not stay on show
     }
 
     private void FixedSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)

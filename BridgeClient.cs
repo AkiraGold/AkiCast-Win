@@ -88,6 +88,8 @@ public sealed class BridgeStatusDto
     [JsonPropertyName("latency_auto")] public bool LatencyAuto { get; set; }
     [JsonPropertyName("latency_ms")] public int LatencyMs { get; set; }
     [JsonPropertyName("latency_now_ms")] public int LatencyNowMs { get; set; }
+    [JsonPropertyName("sample_rate")] public int SampleRate { get; set; }
+    [JsonPropertyName("bits")] public int Bits { get; set; }
     [JsonPropertyName("underruns")] public ulong Underruns { get; set; }
     [JsonPropertyName("dropped")] public ulong Dropped { get; set; }
     [JsonPropertyName("queued")] public uint Queued { get; set; }
@@ -272,6 +274,14 @@ public sealed class BridgeClient : IDisposable
         var json = JsonSerializer.Serialize(new { auto, ms });
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var resp = await _http.PostAsync(BaseUrl + "/v1/latency", content);
+        resp.EnsureSuccessStatusCode();
+    }
+
+    public async Task SetFormatAsync(int rate, int bits)
+    {
+        var json = JsonSerializer.Serialize(new { rate, bits });
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        using var resp = await _http.PostAsync(BaseUrl + "/v1/format", content);
         resp.EnsureSuccessStatusCode();
     }
 

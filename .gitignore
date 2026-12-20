@@ -53,5 +53,7 @@ _ReSharper*/
 Generated\ Files/
 *_wpftmp.csproj
 
+.DS_Store
+
 # Native lib build output (built from AkiCast-lib)
 /native/
