@@ -16,7 +16,6 @@ public sealed class BridgeInfo
     public string Name { get; set; } = "";
     public string Host { get; set; } = "";
     public ushort Port { get; set; } = DefaultPort;
-    public bool Paired { get; set; }
     public string Endpoint => $"http://{Host}:{Port}";
 }
 
@@ -54,11 +53,8 @@ public sealed partial class BridgeSourceEntry : CommunityToolkit.Mvvm.ComponentM
         get => _selectedOption;
         set
         {
-            if (SetProperty(ref _selectedOption, value) && value is not null && value.Id != SourceId)
-            {
-                SourceId = value.Id;
-                OnPropertyChanged(nameof(SourceId));
-            }
+            if (value is null) return; // a reused list row clears its menu before filling it; that is no choice
+            if (SetProperty(ref _selectedOption, value)) SourceId = value.Id;
         }
     }
 
@@ -70,6 +66,28 @@ public sealed partial class BridgeSourceEntry : CommunityToolkit.Mvvm.ComponentM
     }
 
     public System.Collections.ObjectModel.ObservableCollection<SourceOption> PickerItems { get; } = new();
+
+    /* Input this entry stands for on the Bridge; differs from SourceId until a change has been sent. */
+    public string BridgeId { get; set; } = "";
+    public bool Changed { get; set; }
+    public bool Sending { get; set; }
+}
+
+public sealed class BridgeDevice
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("current")] public bool Current { get; set; }
+
+    public string Label => Current ? $"{Name} (this PC)" : Name;
+    public string RemoveText => Current ? "Unpair" : "Remove";
+}
+
+public sealed class BridgeInputDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("gain")] public int Gain { get; set; } = 100;
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
 }
 
 public sealed class BridgeStatusDto
@@ -78,8 +96,7 @@ public sealed class BridgeStatusDto
     [JsonPropertyName("bridge_name")] public string BridgeName { get; set; } = "";
     [JsonPropertyName("lib_version")] public string LibVersion { get; set; } = "";
     [JsonPropertyName("version")] public string Version { get; set; } = "";
-    [JsonPropertyName("paired")] public bool Paired { get; set; }
-    [JsonPropertyName("selected_source")] public string SelectedSource { get; set; } = "";
+    [JsonPropertyName("inputs")] public List<BridgeInputDto> Inputs { get; set; } = new();
     [JsonPropertyName("receiver_name")] public string ReceiverName { get; set; } = "";
     [JsonPropertyName("receiver_host")] public string ReceiverHost { get; set; } = "";
     [JsonPropertyName("receiver_port")] public int ReceiverPort { get; set; }
@@ -158,35 +175,42 @@ public sealed class BridgeClient : IDisposable
         }
     }
 
-    public async Task<(bool ok, string error, string? token, string? name)> PairAsync()
+    /// <summary>Trades a pairing code for this PC's own token. Without a code the Bridge answers with where to find
+    /// one. Returns an empty string on success, otherwise the Bridge's explanation.</summary>
+    public async Task<string> PairAsync(string code)
     {
-        try
-        {
-            using var resp = await _http.PostAsync(BaseUrl + "/v1/pair", null);
-            var body = await resp.Content.ReadAsStringAsync();
-            if (resp.StatusCode == HttpStatusCode.Conflict)
-                return (false, "This Bridge is already paired. Restart it with AKICAST_BRIDGE_UNPAIR=1 to pair again.", null, null);
-            if (!resp.IsSuccessStatusCode)
-                return (false, $"Bridge pairing failed ({(int)resp.StatusCode}).", null, null);
-            using var doc = JsonDocument.Parse(body);
-            var token = doc.RootElement.GetProperty("token").GetString();
-            var name = doc.RootElement.GetProperty("bridge_name").GetString();
-            Token = token;
-            return (true, "", token, name);
-        }
-        catch (Exception ex)
-        {
-            return (false, ex.Message, null, null);
-        }
+        var json = JsonSerializer.Serialize(new { code, name = Environment.MachineName });
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        using var resp = await _http.PostAsync(BaseUrl + "/v1/pair", content);
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        if (!resp.IsSuccessStatusCode)
+            return doc.RootElement.GetProperty("error").GetString() ?? "The Bridge refused to pair.";
+        Token = doc.RootElement.GetProperty("token").GetString();
+        return "";
     }
 
-    public async Task<BridgeStatusDto?> GetStatusAsync()
+    public async Task<(string code, int expiresSeconds)> NewPairCodeAsync()
     {
-        try { return (await FetchStatusAsync()).status; }
-        catch { return null; }
+        using var resp = await _http.PostAsync(BaseUrl + "/v1/pair/code", null);
+        resp.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        return (doc.RootElement.GetProperty("code").GetString() ?? "", doc.RootElement.GetProperty("expires_s").GetInt32());
     }
 
-    /// <summary>Like GetStatusAsync, but network failures throw so they are not mistaken for a rejected token.</summary>
+    public async Task<List<BridgeDevice>> GetDevicesAsync()
+    {
+        using var resp = await _http.GetAsync(BaseUrl + "/v1/devices");
+        resp.EnsureSuccessStatusCode();
+        return JsonSerializer.Deserialize<List<BridgeDevice>>(await resp.Content.ReadAsStringAsync()) ?? new();
+    }
+
+    public async Task RemoveDeviceAsync(string id)
+    {
+        using var resp = await _http.DeleteAsync(BaseUrl + $"/v1/devices/{Uri.EscapeDataString(id)}");
+        if (resp.StatusCode != HttpStatusCode.NotFound) resp.EnsureSuccessStatusCode();
+    }
+
+    /// <summary>Network failures throw, so they are not mistaken for a rejected token.</summary>
     public async Task<(BridgeStatusDto? status, bool unauthorized)> FetchStatusAsync()
     {
         using var resp = await _http.GetAsync(BaseUrl + "/v1/status");
@@ -204,17 +228,18 @@ public sealed class BridgeClient : IDisposable
         return JsonSerializer.Deserialize<List<BridgeSourceInfo>>(body) ?? new();
     }
 
-    public async Task SelectSourceAsync(string id)
+    /// <summary>Adds an input to the mix or changes it. With replaces, it takes that input's place in the list.</summary>
+    public async Task SetInputAsync(string id, int gain, bool enabled, string replaces = "")
     {
-        using var resp = await _http.PostAsync(BaseUrl + $"/v1/sources/{Uri.EscapeDataString(id)}/select", null);
+        var json = JsonSerializer.Serialize(new { gain, enabled, replaces });
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        using var resp = await _http.PostAsync(BaseUrl + $"/v1/inputs/{Uri.EscapeDataString(id)}", content);
         resp.EnsureSuccessStatusCode();
     }
 
-    public async Task SetSourceGainAsync(string id, int value)
+    public async Task RemoveInputAsync(string id)
     {
-        var json = JsonSerializer.Serialize(new { value });
-        using var content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var resp = await _http.PostAsync(BaseUrl + $"/v1/sources/{Uri.EscapeDataString(id)}/gain", content);
+        using var resp = await _http.DeleteAsync(BaseUrl + $"/v1/inputs/{Uri.EscapeDataString(id)}");
         resp.EnsureSuccessStatusCode();
     }
 
@@ -361,11 +386,6 @@ public sealed class BridgeClient : IDisposable
             return null;
 
         var info = new BridgeInfo { Host = fromIp, Port = BridgeInfo.DefaultPort };
-        if (text.Contains("paired=1", StringComparison.Ordinal))
-            info.Paired = true;
-        else if (text.Contains("paired=0", StringComparison.Ordinal))
-            info.Paired = false;
-
         var nameIdx = text.IndexOf("name=", StringComparison.Ordinal);
         if (nameIdx >= 0)
         {

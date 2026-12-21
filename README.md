@@ -20,7 +20,7 @@ Lives in the notification area. Click the tray icon for the popup: pick a receiv
 - Live stats: silence insertions, dropped frames, buffered frames
 - MMCSS Pro Audio on capture/mix threads, 1 ms timer while streaming
 - Inbound UDP firewall rule via UAC on first launch (required for AirPlay timing/control)
-- **AkiCast Bridge** remote: when a Bridge is on the LAN, **Bridge** appears top-right — pair once, then the same UI controls the Mini (banner: *Controlling Bridge · …*). Local capture pauses; sources become the Bridge’s detected inputs, with per-source gain. **Local** exits Bridge mode.
+- **AkiCast Bridge** remote: when a Bridge is on the LAN, **Bridge** appears top-right — pair once with a 6-digit code (from the Bridge's log, or from **Add device** in an app that's already paired), then the same UI controls the Mini (banner: *Controlling Bridge · …*). Local capture pauses; sources become the Bridge’s detected inputs, which can be mixed together, each with its own gain. Other apps can control the Bridge at the same time; **Paired devices** adds and removes them. **Local** exits Bridge mode.
 
 ## Stack
 

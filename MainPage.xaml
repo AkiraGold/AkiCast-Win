@@ -37,6 +37,18 @@
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
           </StackPanel>
 
+            <StackPanel x:Name="PairPanel" Spacing="8" Visibility="Collapsed">
+                <TextBlock Text="Pair with the Bridge" FontWeight="SemiBold" />
+                <TextBlock x:Name="PairPromptText" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBox x:Name="PairCodeBox" Width="120" MaxLength="7" PlaceholderText="000000"
+                             AutomationProperties.Name="Pairing code" KeyDown="PairCodeBox_KeyDown" />
+                    <Button x:Name="PairButton" Content="Pair" Click="PairButton_Click" />
+                    <Button Content="Cancel" Click="PairCancelButton_Click" />
+                </StackPanel>
+            </StackPanel>
+
             <StackPanel x:Name="DisconnectedPanel" Spacing="14">
             <Grid>
                 <TextBlock Text="Receiver" FontSize="12" FontWeight="SemiBold"
@@ -149,9 +161,7 @@
                                             </Grid.ColumnDefinitions>
                                             <SymbolIcon Symbol="Volume" VerticalAlignment="Center" />
                                             <Slider Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1"
-                                                    Value="{x:Bind GainPercent, Mode=TwoWay}" VerticalAlignment="Center"
-                                                    ManipulationCompleted="GainSlider_ManipulationCompleted"
-                                                    Tag="{x:Bind}" />
+                                                    Value="{x:Bind GainPercent, Mode=TwoWay}" VerticalAlignment="Center" />
                                             <TextBlock Grid.Column="2" Text="{x:Bind GainText, Mode=OneWay}" TextAlignment="Right"
                                                        VerticalAlignment="Center"
                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -297,6 +307,35 @@
                     <ComboBoxItem Content="24-bit" />
                 </ComboBox>
             </Grid>
+
+            <Expander x:Name="BridgeDevicesExpander" Header="Paired devices" Visibility="Collapsed"
+                      HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="These apps can control the Bridge." TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <ItemsRepeater ItemsSource="{x:Bind _poller.BridgeDevices}">
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="local:BridgeDevice">
+                                <Grid Margin="0,2" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{x:Bind Label}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                    <Button Grid.Column="1" Content="{x:Bind RemoveText}" Tag="{x:Bind}"
+                                            Click="RemoveBridgeDevice_Click" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                    <Button x:Name="AddBridgeDeviceButton" Content="+ Add device" Click="AddBridgeDeviceButton_Click" />
+                    <StackPanel x:Name="NewDeviceCodePanel" Visibility="Collapsed">
+                        <TextBlock x:Name="NewDeviceCodeText" FontSize="28" FontWeight="SemiBold" IsTextSelectionEnabled="True" />
+                        <TextBlock Text="Enter this code in the other app within 2 minutes." TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </StackPanel>
+            </Expander>
 
             <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
 

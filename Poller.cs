@@ -334,32 +334,30 @@ public sealed partial class Poller : ObservableObject
     }
 
     private string _bridgeVersion = "";
-    public string BridgeVersion
-    {
-        get => _bridgeVersion;
-        private set
-        {
-            if (SetProperty(ref _bridgeVersion, value))
-                OnPropertyChanged(nameof(BridgeBannerText));
-        }
-    }
+    public string BridgeVersion { get => _bridgeVersion; private set => SetProperty(ref _bridgeVersion, value); }
 
     private string _bridgeLibVersion = "";
     public string BridgeLibVersion { get => _bridgeLibVersion; private set => SetProperty(ref _bridgeLibVersion, value); }
 
     public string BridgeBannerText =>
-        (string.IsNullOrEmpty(BridgeName) ? "Controlling Bridge" : $"Controlling Bridge · {BridgeName}")
-        + (string.IsNullOrEmpty(BridgeVersion) ? "" : $" · v{BridgeVersion}");
+        string.IsNullOrEmpty(BridgeName) ? "Controlling Bridge" : $"Controlling Bridge · {BridgeName}";
 
     public ObservableCollection<BridgeSourceInfo> BridgeSources { get; } = new();
     public ObservableCollection<BridgeSourceEntry> BridgeSourceEntries { get; } = new();
 
-    private string? _bridgeSelectedSource;
-    public string? BridgeSelectedSource
-    {
-        get => _bridgeSelectedSource;
-        set => SetProperty(ref _bridgeSelectedSource, value);
-    }
+    public bool CanAddBridgeSource => BridgeSourceEntries.Count < BridgeSources.Count;
+
+    private string _pairPrompt = "";
+    public string PairPrompt { get => _pairPrompt; private set => SetProperty(ref _pairPrompt, value); }
+
+    private string _newDeviceCode = "";
+    public string NewDeviceCode { get => _newDeviceCode; private set => SetProperty(ref _newDeviceCode, value); }
+
+    public ObservableCollection<BridgeDevice> BridgeDevices { get; } = new();
+
+    /* Counts changes to the inputs when made and when delivered: a status from in between is already outdated. */
+    private volatile int _bridgeInputEdits;
+    private bool _showingBridgeInputs; // entries are being filled from a status, not edited
 
     private bool _loadingState;
 
@@ -404,8 +402,7 @@ public sealed partial class Poller : ObservableObject
                 {
                     Host = state.BridgeHost!,
                     Port = state.BridgePort == 0 ? BridgeInfo.DefaultPort : state.BridgePort,
-                    Name = string.IsNullOrEmpty(state.BridgeName) ? BridgeInfo.DefaultName : state.BridgeName,
-                    Paired = !string.IsNullOrEmpty(state.BridgeToken)
+                    Name = string.IsNullOrEmpty(state.BridgeName) ? BridgeInfo.DefaultName : state.BridgeName
                 };
                 BridgeName = _knownBridge.Name;
                 _bridge.BaseUrl = _knownBridge.Endpoint;
@@ -599,15 +596,9 @@ public sealed partial class Poller : ObservableObject
             if (!needPair) (st, needPair) = await _bridge.FetchStatusAsync();
             if (needPair)
             {
-                var (ok, err, _, name) = await _bridge.PairAsync();
-                if (!ok)
-                {
-                    AppLog.Write($"bridge pairing failed: {err}");
-                    Notice = err;
-                    return;
-                }
-                if (!string.IsNullOrEmpty(name)) BridgeName = name!;
-                SaveState(); // the Bridge hands out its token only once
+                PairPrompt = await _bridge.PairAsync(""); // a Bridge with open pairing needs no code
+                if (PairPrompt.Length > 0) return;
+                SaveState();
                 (st, _) = await _bridge.FetchStatusAsync();
             }
             if (st is null)
@@ -622,10 +613,9 @@ public sealed partial class Poller : ObservableObject
             BridgeName = st.BridgeName;
             BridgeSources.Clear();
             foreach (var s in sources) BridgeSources.Add(s);
-            BridgeSelectedSource = string.IsNullOrEmpty(st.SelectedSource) ? sources.FirstOrDefault()?.Id : st.SelectedSource;
-            RebuildBridgeSourceEntries(BridgeSelectedSource);
+            RebuildBridgeSourceEntries(st.Inputs);
             ErrorMessage = "";
-            ApplyBridgeStatus(st);
+            ApplyBridgeStatus(st, _bridgeInputEdits);
             if (_bridgePollCts is null) StartBridgePolling();
             SaveState();
             AppLog.Write("bridge mode entered");
@@ -641,6 +631,98 @@ public sealed partial class Poller : ObservableObject
             BridgeBusy = false;
         }
         await DiscoverAsync();
+    }
+
+    public async Task SubmitPairCodeAsync(string code)
+    {
+        code = code.Replace(" ", "");
+        if (code.Length == 0 || BridgeBusy) return;
+        BridgeBusy = true;
+        try
+        {
+            PairPrompt = await _bridge.PairAsync(code);
+            if (PairPrompt.Length > 0) return;
+            SaveState(); // the Bridge hands out a token only once
+            AppLog.Write("bridge paired");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"bridge pairing failed: {ex.Message}");
+            PairPrompt = $"Pairing failed: {ex.Message}";
+            return;
+        }
+        finally
+        {
+            BridgeBusy = false;
+        }
+        await EnterBridgeModeAsync();
+    }
+
+    public void CancelPairing() => PairPrompt = "";
+
+    public async Task RefreshBridgeDevicesAsync()
+    {
+        try { ShowBridgeDevices(await _bridge.GetDevicesAsync()); }
+        catch (Exception ex) { Notice = ex.Message; }
+    }
+
+    private void ShowBridgeDevices(List<BridgeDevice> devices)
+    {
+        BridgeDevices.Clear();
+        foreach (var d in devices) BridgeDevices.Add(d);
+        OnPropertyChanged(nameof(BridgeDevices));
+    }
+
+    public async Task AddBridgeDeviceAsync()
+    {
+        try
+        {
+            var before = (await _bridge.GetDevicesAsync()).Select(d => d.Id).ToHashSet();
+            var (code, seconds) = await _bridge.NewPairCodeAsync();
+            NewDeviceCode = code;
+            var until = DateTime.UtcNow.AddSeconds(seconds);
+            while (DateTime.UtcNow < until && NewDeviceCode == code)
+            {
+                await Task.Delay(2000);
+                var now = await _bridge.GetDevicesAsync();
+                if (now.All(d => before.Contains(d.Id))) continue;
+                ShowBridgeDevices(now);
+                break;
+            }
+            if (NewDeviceCode == code) NewDeviceCode = "";
+        }
+        catch (Exception ex)
+        {
+            NewDeviceCode = "";
+            Notice = ex.Message;
+        }
+    }
+
+    public async Task RemoveBridgeDeviceAsync(BridgeDevice device)
+    {
+        try
+        {
+            await _bridge.RemoveDeviceAsync(device.Id);
+            if (device.Current) ForgetBridge("");
+            else await RefreshBridgeDevicesAsync();
+        }
+        catch (Exception ex)
+        {
+            Notice = ex.Message;
+        }
+    }
+
+    /* Our token no longer works: removed here, or from another app. */
+    private void ForgetBridge(string notice)
+    {
+        if (string.IsNullOrEmpty(_bridge.Token)) return;
+        _bridge.Token = null;
+        NewDeviceCode = "";
+        BridgePhase = PhaseKind.Idle;
+        if (BridgeMode) ExitBridgeMode();
+        else SaveState();
+        Notice = notice;
+        AppLog.Write("bridge unpaired");
     }
 
     private static string BridgeLabel(BridgeInfo info) =>
@@ -686,7 +768,17 @@ public sealed partial class Poller : ObservableObject
             {
                 try
                 {
-                    var st = await _bridge.GetStatusAsync();
+                    BridgeStatusDto? st = null;
+                    int inputEdits = _bridgeInputEdits;
+                    var token = _bridge.Token;
+                    if (!string.IsNullOrEmpty(token))
+                    {
+                        bool rejected = false;
+                        try { (st, rejected) = await _bridge.FetchStatusAsync(); }
+                        catch { }
+                        if (rejected)
+                            Post(() => { if (_bridge.Token == token) ForgetBridge("This PC is no longer paired with the Bridge."); });
+                    }
                     if (st is not null)
                     {
                         bool recovered = failures >= 3;
@@ -694,7 +786,7 @@ public sealed partial class Poller : ObservableObject
                         Post(() =>
                         {
                             if (recovered && BridgeMode) Notice = "";
-                            ApplyBridgeStatus(st);
+                            ApplyBridgeStatus(st, inputEdits);
                         });
                     }
                     else if (++failures == 3)
@@ -720,7 +812,7 @@ public sealed partial class Poller : ObservableObject
         _bridgePollCts = null;
     }
 
-    private void ApplyBridgeStatus(BridgeStatusDto? st)
+    private void ApplyBridgeStatus(BridgeStatusDto? st, int inputEdits)
     {
         if (st is null) return;
         BridgePhase = st.Phase switch
@@ -747,7 +839,7 @@ public sealed partial class Poller : ObservableObject
         StatUnderruns = st.Underruns;
         StatDropped = st.Dropped;
         StatQueued = st.Queued;
-        BridgeSelectedSource = st.SelectedSource;
+        if (inputEdits == _bridgeInputEdits) ShowBridgeInputs(st.Inputs);
         if (BridgePhase == PhaseKind.Error && !string.IsNullOrEmpty(st.Error))
             ErrorMessage = st.Error;
         if ((BridgeStreaming || BridgeConnecting) && !string.IsNullOrEmpty(st.ReceiverHost))
@@ -757,77 +849,116 @@ public sealed partial class Poller : ObservableObject
         }
     }
 
-    public async Task SelectBridgeSourceAsync(string id)
+    public void AddBridgeSource()
     {
-        if (!BridgeMode || string.IsNullOrEmpty(id)) return;
-        await _bridge.SelectSourceAsync(id);
-        BridgeSelectedSource = id;
+        var unused = BridgeSources.FirstOrDefault(s => BridgeSourceEntries.All(e => e.SourceId != s.Id));
+        if (!BridgeMode || unused is null) return;
+        _ = ChangeBridgeInputsAsync(() => _bridge.SetInputAsync(unused.Id, 100, true));
     }
 
-    public async Task ApplyBridgeSourceGainAsync(BridgeSourceEntry entry)
+    public void RemoveBridgeSource(BridgeSourceEntry entry) =>
+        _ = ChangeBridgeInputsAsync(() => _bridge.RemoveInputAsync(entry.BridgeId));
+
+    private async Task ChangeBridgeInputsAsync(Func<Task> change)
     {
-        if (!BridgeMode || string.IsNullOrEmpty(entry.SourceId)) return;
+        _bridgeInputEdits++;
         try
         {
-            await _bridge.SetSourceGainAsync(entry.SourceId, (int)Math.Round(entry.GainPercent));
+            await change();
+            var (st, _) = await _bridge.FetchStatusAsync();
+            _bridgeInputEdits++;
+            if (st is not null && BridgeMode) ShowBridgeInputs(st.Inputs);
         }
         catch (Exception ex)
         {
+            _bridgeInputEdits++;
             Notice = ex.Message;
         }
     }
 
-    public void AddBridgeSource()
+    private void ShowBridgeInputs(List<BridgeInputDto> inputs)
     {
-        if (!BridgeMode || BridgeSources.Count == 0) return;
-        var entry = NewBridgeSourceEntry(BridgeSources[0].Id);
-        entry.PropertyChanged += OnBridgeEntryChanged;
-        BridgeSourceEntries.Add(entry);
-        _ = SelectBridgeSourceAsync(entry.SourceId);
+        if (BridgeSourceEntries.Any(e => e.Sending)) return;
+        if (!inputs.Select(i => i.Id).SequenceEqual(BridgeSourceEntries.Select(e => e.SourceId)))
+        {
+            RebuildBridgeSourceEntries(inputs);
+            return;
+        }
+        _showingBridgeInputs = true;
+        foreach (var (input, entry) in inputs.Zip(BridgeSourceEntries))
+        {
+            entry.Enabled = input.Enabled;
+            if ((int)Math.Round(entry.GainPercent) != input.Gain) entry.GainPercent = input.Gain;
+        }
+        _showingBridgeInputs = false;
     }
 
-    public void RemoveBridgeSource(BridgeSourceEntry entry)
-    {
-        entry.PropertyChanged -= OnBridgeEntryChanged;
-        BridgeSourceEntries.Remove(entry);
-        var next = BridgeSourceEntries.FirstOrDefault(e => e.Enabled) ?? BridgeSourceEntries.FirstOrDefault();
-        if (next is not null)
-            _ = SelectBridgeSourceAsync(next.SourceId);
-    }
-
-    private void RebuildBridgeSourceEntries(string? selectedId)
+    private void RebuildBridgeSourceEntries(List<BridgeInputDto> inputs)
     {
         foreach (var e in BridgeSourceEntries)
             e.PropertyChanged -= OnBridgeEntryChanged;
         BridgeSourceEntries.Clear();
-        if (BridgeSources.Count == 0) return;
-        var id = selectedId ?? BridgeSources[0].Id;
-        var entry = NewBridgeSourceEntry(id);
-        entry.PropertyChanged += OnBridgeEntryChanged;
-        BridgeSourceEntries.Add(entry);
-    }
-
-    private BridgeSourceEntry NewBridgeSourceEntry(string sourceId)
-    {
-        var entry = new BridgeSourceEntry { Enabled = true, SourceId = sourceId };
-        foreach (var s in BridgeSources)
-            entry.PickerItems.Add(new SourceOption { Id = s.Id, Label = s.Label });
-        entry.SelectedOption = entry.PickerItems.FirstOrDefault(o => o.Id == sourceId)
-            ?? entry.PickerItems.FirstOrDefault();
-        if (entry.SelectedOption is not null)
-            entry.SourceId = entry.SelectedOption.Id;
-        return entry;
+        foreach (var input in inputs)
+        {
+            var entry = new BridgeSourceEntry
+            {
+                BridgeId = input.Id,
+                SourceId = input.Id,
+                Enabled = input.Enabled,
+                GainPercent = input.Gain
+            };
+            // An input can be in the mix only once, so the ones other entries use are left out.
+            foreach (var s in BridgeSources.Where(s => s.Id == input.Id || inputs.All(i => i.Id != s.Id)))
+                entry.PickerItems.Add(new SourceOption { Id = s.Id, Label = s.Label });
+            if (entry.PickerItems.All(o => o.Id != input.Id))
+                entry.PickerItems.Insert(0, new SourceOption { Id = input.Id, Label = $"{input.Id} (not connected)" });
+            entry.SelectedOption = entry.PickerItems.First(o => o.Id == input.Id);
+            entry.PropertyChanged += OnBridgeEntryChanged;
+            BridgeSourceEntries.Add(entry);
+        }
+        OnPropertyChanged(nameof(CanAddBridgeSource));
     }
 
     private void OnBridgeEntryChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (sender is not BridgeSourceEntry entry) return;
-        if (e.PropertyName is nameof(BridgeSourceEntry.SourceId) or nameof(BridgeSourceEntry.SelectedOption)
-            or nameof(BridgeSourceEntry.Enabled))
+        if (_showingBridgeInputs || sender is not BridgeSourceEntry entry) return;
+        if (e.PropertyName is nameof(BridgeSourceEntry.SourceId) or nameof(BridgeSourceEntry.Enabled)
+            or nameof(BridgeSourceEntry.GainPercent))
+            _ = SendBridgeEntryAsync(entry);
+    }
+
+    /* One request per entry at a time, always with the newest values, so dragging a slider cannot arrive out of order. */
+    private async Task SendBridgeEntryAsync(BridgeSourceEntry entry)
+    {
+        _bridgeInputEdits++;
+        entry.Changed = true;
+        if (entry.Sending) return;
+        entry.Sending = true;
+        bool replaced = false;
+        try
         {
-            if (entry.Enabled && !string.IsNullOrEmpty(entry.SourceId))
-                _ = SelectBridgeSourceAsync(entry.SourceId);
+            while (entry.Changed)
+            {
+                entry.Changed = false;
+                var id = entry.SourceId;
+                var old = entry.BridgeId == id ? "" : entry.BridgeId;
+                await _bridge.SetInputAsync(id, (int)Math.Round(entry.GainPercent), entry.Enabled, old);
+                entry.BridgeId = id;
+                replaced |= old.Length > 0;
+            }
         }
+        catch (Exception ex)
+        {
+            entry.Changed = false;
+            Notice = ex.Message;
+            replaced = true;
+        }
+        finally
+        {
+            entry.Sending = false;
+            _bridgeInputEdits++;
+        }
+        if (replaced) await ChangeBridgeInputsAsync(() => Task.CompletedTask); // the other entries' choices changed too
     }
 
     public void Select(DeviceInfo device)
